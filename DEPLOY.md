@@ -1,181 +1,99 @@
-# 部署与配置步骤
+# Linux 部署
 
-以下以专属用户 `rusttrader` 为例，家目录为 `/home/rusttrader`，安装目录为 `/home/rusttrader/rust-trader`。使用其他用户名时，同步替换命令中的用户名、组名及 `/home/rusttrader` 路径。系统需有 Bash、tar、gzip 和 `flock`。
+将 Linux x86_64 发布包放到普通用户可写的目录。目标机需要 Bash、tar、gzip、flock 和常用系统命令，包内的静态二进制可直接执行。
 
-## 1. 创建专属用户
+首次使用时可参考 [功能与使用示例](FEATURES.md)，按示例发单、查询盘口和回放报价。
 
-以有 sudo 权限的管理员执行：
+## 解压并启动
 
-```bash
-sudo useradd --create-home --user-group --home-dir /home/rusttrader --shell /bin/bash rusttrader
-```
-
-## 2. 将安装文件交给专属用户
-
-管理员进入已上传安装文件的目录，执行：
+将下面的 `VERSION` 替换为下载文件名中的发布编号。
 
 ```bash
-sudo install -o rusttrader -g rusttrader -m 0644 \
-  rust-trader-dev-d1f0657-10-linux-x86_64-musl.tar.gz \
-  /home/rusttrader/
-sudo -iu rusttrader
+archive=rust-trader-VERSION-linux-x86_64-musl.tar.gz
+tar -xzf "$archive"
+cd "${archive%.tar.gz}"
 ```
 
-切换后，以下解压、配置及普通启停命令均由 `rusttrader` 执行。
-
-## 3. 在家目录下解压安装
-
-```bash
-cd /home/rusttrader
-mkdir -p /home/rusttrader/rust-trader
-tar -xzf /home/rusttrader/rust-trader-dev-d1f0657-10-linux-x86_64-musl.tar.gz \
-  --strip-components=1 -C /home/rusttrader/rust-trader
-cd /home/rusttrader/rust-trader
-```
-
-后续配置与启停命令均在 `/home/rusttrader/rust-trader` 中执行。文件由执行解压的 `rusttrader` 用户拥有，可直接修改 `configs/`。
-
-## 4. 配置运行参数
-
-编辑 `configs/runtime.env`：
-
-```bash
-vi configs/runtime.env
-```
-
-按需要修改：
+打开 `configs/runtime.env`，按需修改这三项。默认值也可直接启动。
 
 ```ini
+BIND_IP=0.0.0.0
+FIX_PORT=5001
 REST_PORT=8080
-RUST_LOG=info
-APP_LOG_PATH=logs/app
-APP_LOG_RETENTION_DAYS=14
-FIX_LOG_RETENTION_DAYS=14
-START_TIMEOUT=15
-STOP_TIMEOUT=15
 ```
-
-- `REST_PORT`：REST 端口。
-- `RUST_LOG`：运行日志级别，日常用 `info`，排查问题时可改为 `debug`。
-- `APP_LOG_PATH`：运行日志目录；相对路径以安装目录为基准。
-- 两个 `RETENTION_DAYS`：对应日志保留天数，`0` 表示不自动清理。
-- `START_TIMEOUT`、`STOP_TIMEOUT`：启动和停止等待秒数，填写正整数。
-
-每行使用 `KEY=value`，不加引号，不使用变量展开。已有同名环境变量会覆盖文件值。
-
-## 5. 配置交易品种
-
-编辑 `configs/instruments.txt`：
 
 ```bash
-vi configs/instruments.txt
-```
-
-每行填写一个数字 ID 和品种代码，以空格分隔，例如：
-
-```text
-1 IBM
-2 AAPL
-3 AMZN
-```
-
-ID 必须是正整数；ID 和品种代码分别保持唯一。至少保留一个有效品种；以 `#` 或 `//` 开头的行是注释。
-
-## 6. 配置 FIX 接入
-
-编辑 `configs/qf_exchange_settings`：
-
-```bash
-vi configs/qf_exchange_settings
-```
-
-在 `[DEFAULT]` 中按需要调整日志位置，保留以下运行设置：
-
-```ini
-[DEFAULT]
-ConnectionType=acceptor
-BeginString=FIX.4.2
-HeartBtInt=30
-ResetOnLogout=Y
-ResetOnDisconnect=Y
-PersistMessages=N
-UseDataDictionary=Y
-Logging=Y
-FileLogPath=logs/exchange
-DynamicSessions=N
-```
-
-在每个 `[SESSION]` 中设置服务端身份、允许连接的客户端身份和监听端口，例如：
-
-```ini
-[SESSION]
-SenderCompID=GOX
-TargetCompID=CLIENT
-SocketAcceptPort=5001
-```
-
-- `SenderCompID`：本服务的 FIX 身份；所有会话使用相同值。
-- `TargetCompID`：允许连接的客户端身份，应与对端发送的 `SenderCompID` 一致。
-- `SocketAcceptPort`：FIX 监听端口；修改时同步修改所有会话。
-- 新增客户端时，添加一个 `[SESSION]`；删除不使用的会话。
-- `Logging=Y` 开启 FIX 原文日志，`N` 关闭；`FileLogPath` 是 FIX 日志目录。
-
-确保目标机器网络允许实际使用的 FIX 和 REST 端口。
-
-使用自带的 client 或 playback 时，再编辑 `configs/qf_connector_settings`，将 `SocketConnectHost`、`SocketConnectPort` 设置为服务地址和 FIX 端口，并确保双方 CompID 对应。
-
-## 7. 检查配置并启动
-
-```bash
-./traderctl check
 ./traderctl start
-./traderctl status
 curl http://127.0.0.1:8080/api/instruments/
 ```
 
-修改过 `REST_PORT` 时，将查询地址中的 `8080` 换成实际端口。若检查或启动失败，先查看安装目录下的日志：
+`start` 会校验配置并等待 FIX 和 REST 就绪。将查询地址替换为实际的监听 IP 和 REST 端口。FIX 和 REST 使用同一个 `BIND_IP`，可填写 IPv4 或 IPv6 地址。默认 `0.0.0.0` 监听所有 IPv4 接口，`127.0.0.1` 只接受本机访问。确保使用的端口在目标网络上可访问。
 
-```text
-logs/app/                         运行日志
-logs/exchange/YYYY-MM-DD/         FIX 会话日志
-```
+发布方提供的 `*.tar.gz.sha256` 可在解压前用 `sha256sum -c` 核对。解压后、编辑配置前，可在安装目录运行 `sha256sum -c SHA256SUMS` 核对包内文件。
 
-修改日志路径后，按配置中的位置查看。
+## 运行与维护
 
-## 8. 停止、重启及修改配置
+| 命令 | 用途 |
+| --- | --- |
+| `./traderctl check` | 检查配置和日志目录权限 |
+| `./traderctl status` | 查看当前实例状态 |
+| `./traderctl stop` | 停止当前实例 |
+| `./traderctl restart` | 重启并加载配置 |
+
+停止或重启会清空内存中的订单。不同安装目录的进程状态独立，每个实例需使用独立的端口。升级时请先停止旧实例，将 `configs/` 和 `state/fix/` 一并迁入新目录，执行 `./traderctl check` 再启动。
+
+默认安装的 FIX 收发序号存放在 `state/fix/`，显式指定 `-fix PATH` 时存放在 `PATH.seq/`。目录须可写，重启时保留，勿随日志清理。序号独立于 `Logging` 和 `PersistMessages`，保留默认配置即可。旧版没有序号文件，首次升级需双方用 `34=1, 141=Y` 重置一次。之后使用客户端下一序号和 `141=N` 续接。
+
+每条消息更新本地文件，适用于进程重启，不保证主机突然断电时落盘。发送前先记录序号，若进程恰在记录和网络送达之间退出，客户端可用 ResendRequest 请求 GapFill。历史成交不会重放，需另行核对。
+
+应用及控制台日志默认写入 `logs/app/`，FIX 会话日志默认写入 `logs/exchange/YYYY-MM-DD/`。启动失败时可先查看控制台和应用日志。可选的 `runtime.env` 参数如下。
+
+- `RUST_LOG` 控制日志级别，默认 `info`。
+- `APP_LOG_PATH` 指定应用和控制台日志目录，默认 `logs/app`。相对路径以安装目录为基准。
+- `APP_LOG_RETENTION_DAYS` 和 `FIX_LOG_RETENTION_DAYS` 默认均为 14 天，设为 0 时禁用自动清理。
+- `START_TIMEOUT` 和 `STOP_TIMEOUT` 默认均为 15 秒。
+
+配置文件每行使用 `KEY=value`，值无需引号。同名环境变量优先。
+
+## 品种和 FIX 会话
+
+`configs/instruments.txt` 每行用空格分隔数字 ID 和品种代码，例如 `1 IBM`。ID 为正整数，ID 和代码各自唯一，文件至少保留一个有效品种。以 `#` 或 `//` 开头的行是注释。
+
+`configs/qf_exchange_settings` 在各个 `[SESSION]` 中声明允许连接的 `TargetCompID`。客户端用对应的 `SenderCompID` 登录，所有接入会话共用同一个服务端 `SenderCompID`。在 `[DEFAULT]` 中可通过 `Logging=Y/N` 和 `FileLogPath` 控制 FIX 会话日志。
+
+省略 `FIX_PORT` 时继续使用 QuickFIX 配置中的端口。此时服务端各 `[SESSION]` 的 `SocketAcceptPort` 必须一致，连接端用 `SocketConnectPort`。
+
+在同一安装目录运行自带工具时，默认读取 `configs/qf_connector_settings`，使用 `runtime.env` 中设置的 FIX 端口和具体绑定地址。若绑定地址为通配地址，连接主机仍由 `SocketConnectHost` 指定，出厂值为 `localhost`。连接其他机器时，可用 `-fix /path/to/settings` 选择独立的会话配置。
 
 ```bash
-./traderctl stop
-./traderctl restart
+./bin/client
+./bin/playback
 ```
 
-修改配置后重启生效；需要修改多个文件时，可先停止，编辑完成后执行 `check` 和 `start`。停止或重启会清空内存中的订单状态。
+## 可选的专属账号与 systemd
 
-## 9. 可选：使用 systemd 托管
+如需隔离服务器账号，管理员可先创建普通用户，再将发布包交给该用户解压和运行。
 
-先在 `rusttrader` 用户的安装目录中停止后台实例并生成服务文件：
+```bash
+sudo useradd --create-home --user-group --home-dir /home/rusttrader --shell /bin/bash rusttrader
+sudo install -o rusttrader -g rusttrader -m 0644 "$archive" /home/rusttrader/
+sudo -iu rusttrader
+```
+
+若需使用 systemd，先在安装目录以运行服务的普通用户执行以下命令。
 
 ```bash
 ./traderctl stop
 ./traderctl systemd-unit > systemd/rust-trader.service
-exit
 ```
 
-`exit` 返回之前的管理员终端。由管理员安装并启动服务，服务进程仍以 `rusttrader` 运行：
+再由管理员从同一个安装目录注册服务。
 
 ```bash
-sudo install -m 644 /home/rusttrader/rust-trader/systemd/rust-trader.service /etc/systemd/system/rust-trader.service
+sudo install -m 644 systemd/rust-trader.service /etc/systemd/system/rust-trader.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now rust-trader
 sudo systemctl status rust-trader
 ```
 
-托管后由管理员使用以下命令启停，无需给 `rusttrader` 授予 sudo 权限：
-
-```bash
-sudo systemctl stop rust-trader
-sudo systemctl start rust-trader
-sudo systemctl restart rust-trader
-```
-
-选择 systemd 后，日常启停统一使用 `systemctl`。
+托管后，使用 `systemctl stop rust-trader` 和 `systemctl restart rust-trader` 管理实例。RHEL/CentOS 的目标版本兼容性以对应压缩包在目标机上的验收为准。

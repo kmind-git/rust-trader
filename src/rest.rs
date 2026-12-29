@@ -4,6 +4,7 @@ use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
 
 use crate::core::exchange::Engine;
+use crate::core::stats::Statistics;
 use crate::market_data::{InstrumentSnapshot, MarketDataReader};
 
 /// read-only REST api; endpoint paths and JSON field names are part of the
@@ -44,7 +45,7 @@ fn to_f64(d: rust_decimal::Decimal) -> f64 {
 enum Snapshot {
     Strings(Vec<String>),
     Book(String, Arc<InstrumentSnapshot>),
-    Stats(String, Arc<InstrumentSnapshot>),
+    Stats(Statistics),
     Missing(String),
 }
 
@@ -63,14 +64,24 @@ fn market_snapshot(reader: &MarketDataReader, path: &str) -> Snapshot {
             if symbol.is_empty() {
                 break;
             }
-            let Some(market) = reader.snapshot(symbol) else {
-                return Snapshot::Missing(format!("the symbol {} is unknown\n", symbol));
-            };
-            return if book {
-                Snapshot::Book(symbol.into(), market)
+            // Decode spaces once. A literal "%20" can be requested as "%2520".
+            let decoded;
+            let symbol = if symbol.contains('%') {
+                decoded = symbol.replace("%20", " ").replace("%25", "%");
+                decoded.as_str()
             } else {
-                Snapshot::Stats(symbol.into(), market)
+                symbol
             };
+            let data = if book {
+                reader
+                    .snapshot(symbol)
+                    .map(|market| Snapshot::Book(symbol.into(), market))
+            } else {
+                reader.statistics(symbol).map(Snapshot::Stats)
+            };
+            return data.unwrap_or_else(|| {
+                Snapshot::Missing(format!("the symbol {} is unknown\n", symbol))
+            });
         }
     }
     Snapshot::Missing("404 page not found".into())
@@ -111,20 +122,18 @@ fn serialize(snapshot: Snapshot) -> (u16, String) {
             };
             serde_json::to_string(&dto).unwrap()
         }
-        Snapshot::Stats(symbol, market) => {
-            let dto = StatsDto {
-                symbol,
-                bid_price: to_f64(market.stats.bid_price),
-                bid_qty: to_f64(market.stats.bid_qty),
-                ask_price: to_f64(market.stats.ask_price),
-                ask_qty: to_f64(market.stats.ask_qty),
-                volume: to_f64(market.stats.volume),
-                high: to_f64(market.stats.high),
-                low: to_f64(market.stats.low),
-                has_high_low: market.stats.has_high_low,
-            };
-            serde_json::to_string(&dto).unwrap()
-        }
+        Snapshot::Stats(stats) => serde_json::to_string(&StatsDto {
+            symbol: stats.symbol,
+            bid_price: to_f64(stats.bid_price),
+            bid_qty: to_f64(stats.bid_qty),
+            ask_price: to_f64(stats.ask_price),
+            ask_qty: to_f64(stats.ask_qty),
+            volume: to_f64(stats.volume),
+            high: to_f64(stats.high),
+            low: to_f64(stats.low),
+            has_high_low: stats.has_high_low,
+        })
+        .unwrap(),
     };
     (200, body)
 }

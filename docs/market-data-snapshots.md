@@ -1,26 +1,25 @@
 # 行情快照发布与查询
 
-2026-09-15：实施按品种的最新完整快照方案。用户允许订阅者/查询者跳过行情中间版本；交易报告的有界队列与失败语义不在此次改造范围内。
+行情按品种发布完整版本。查询方可以跳过中间版本。交易报告继续通过各会话的有界队列投递。
 
 ## 已实现的路径
 
 ```text
 串行修改盘口与累计统计
-    → 记录品种的最终待发布 sequence
-    → 操作内每品种构建一次完整盘口
-    → ArcSwap 原子替换该品种的 InstrumentSnapshot
-    → 多个 REST worker 独立读取 Arc 并生成 JSON
+    → 记录修改过的价格档及最终 sequence
+    → 应用最终价位数量并通过 ArcSwap 原子发布
+    → 按需生成完整盘口数组，REST worker 读取同一版本并生成 JSON
 ```
 
-[market_data.rs](D:/projects/zcodeworkspace/rust-trader/src/market_data.rs) 提供只读 `MarketDataReader` 和仅由 Engine 持有的发布器。每品种一个快照槽，包含 `Book`、`Statistics`、`version` 与 `published_at`。`version` 等于 `Book.sequence`；品种目录独立原子发布，早期取得的 reader 也可发现后创建或加载的品种。更新行情不会复制整个品种目录。
+每个品种的发布版本包含盘口树、`Statistics`、`version` 与 `published_at`。盘口树的未变分支在版本之间共享，写入按变化的价位数更新。首次读取该版本的盘口时构建并缓存 `Book`，其中 `Book.sequence` 等于 `version`。品种目录独立发布，早期取得的 reader 也可发现后创建或加载的品种。[market_data.rs](../src/market_data.rs)
 
-`ArcSwap` 管理快照引用的并发替换及旧引用生命周期。快照读取不获取 Engine Mutex；引用发布与读取采用库的无锁机制，但构建、分配、旧对象释放、JSON 和网络发送仍有成本，不宣称整个服务或完整发布过程都是无锁的。库特性见 [arc-swap 官方文档](https://docs.rs/arc-swap/latest/arc_swap/docs/performance/index.html)。
+`ArcSwap` 管理发布版本的并发替换。行情读取独立于 Engine Mutex。同一版本的并发盘口读取共用一次构建，统计读取直接从发布版本取值。[arc-swap 官方文档](https://docs.rs/arc-swap/latest/arc_swap/docs/performance/index.html)
 
 ## 发布时点与一致性
 
 - 新单、撤单、报价：完成该操作的盘口和统计计算后发布。
 - 改单：移除旧单和重新入单之间不构建中间快照，保留两次逻辑 sequence 递增。改单后剩余量为零时也立即发布空侧。
-- 会话断连、批量 DAY 到期：每品种仅构建一次最终快照，同时保留原有每笔逻辑版本增量。
+- 会话断连、批量 DAY 到期：每品种仅发布一次最终状态，同时保留原有每笔逻辑版本增量。
 - 成交量、高低价每笔完整累计，不从可能被跳过的已发布快照反推统计。
 - 每个操作返回前已发布全部受影响品种。最后一笔更新不需要等下一笔交易或定时器。暂未加入跨操作的固定发布间隔。
 
@@ -35,7 +34,7 @@
 | 路径 | 读取方式 |
 |---|---|
 | `/api/book/{symbol}` | `MarketDataReader`，不取 Engine Mutex |
-| `/api/stats/{symbol}` | 与 Book 同一类完整快照，不取 Engine Mutex |
+| `/api/stats/{symbol}` | 直接读取发布版本的 Statistics，不取 Engine Mutex |
 | `/api/instruments`、原兼容前缀 | 原子品种目录，返回排序后的品种名 |
 | `/api/sessions` | 仍在 Engine Mutex 下读取会话列表 |
 
@@ -52,7 +51,7 @@ python tests/fix42_wire.py
 cargo run --locked --offline --release --example market_snapshot_bench
 ```
 
-新增测试覆盖真实 REST 路由在 Engine 锁被持有时仍可完成，旧快照在更新/断连/Engine 退出后仍可用，旧 reader 跟随品种注册，4 个读者和单个写者并发时快照一致、版本不倒退，以及最后状态立即可见。核心测试同时验证批量操作的构建次数、sequence 增量与累计统计/到期回报不丢。
+测试覆盖真实 REST 路由在 Engine 锁被持有时仍可完成，旧快照在更新、断连或 Engine 退出后仍可用，旧 reader 跟随品种注册，4 个读者和单个写者并发时快照一致、版本不倒退，以及最后状态立即可见。核心测试同时验证批量操作的发布次数、sequence 增量、累计统计和到期回报。
 
 `market_snapshot_bench` 在同一最终 Engine 上比较旧式 `Mutex + Engine::book()` 深复制与新 reader 读取，512 档、1/4 个读者、每读者 25000 次读取，预热后交替顺序测量各 5 次。该结果仅比较读取路径，不含 REST JSON/TCP，不是两个完整发行版本的端到端比较。另单独记录当前实现撤销 8000 单的断连耗时，不据此推算整体吞吐或 p99。实际运行记录见 [性能说明](D:/projects/zcodeworkspace/rust-trader/docs/performance.md)。
 

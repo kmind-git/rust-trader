@@ -37,6 +37,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     case "$key" in
         REST_PORT|RUST_LOG|APP_LOG_PATH|APP_LOG_RETENTION_DAYS|FIX_LOG_RETENTION_DAYS|START_TIMEOUT|STOP_TIMEOUT)
             printf -v "$key" '%s' "$value" ;;
+        BIND_IP|FIX_PORT) ;;  # Validated by exchange.
         *) die "Unknown runtime.env key: $key" ;;
     esac
 done < configs/runtime.env
@@ -69,7 +70,6 @@ STOP_TIMEOUT=$((10#$STOP_TIMEOUT))
 (( REST_PORT > 0 && REST_PORT < 65536 && START_TIMEOUT > 0 && STOP_TIMEOUT > 0 )) || die 'Invalid port or timeout'
 [[ -n "$APP_LOG_PATH" ]] || die 'APP_LOG_PATH cannot be empty'
 export RUST_LOG APP_LOG_PATH APP_LOG_RETENTION_DAYS FIX_LOG_RETENTION_DAYS REST_PORT
-ARGS=(-fix "$ROOT/configs/qf_exchange_settings" -instruments "$ROOT/configs/instruments.txt" -port "$REST_PORT")
 
 proc_start() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
 load_pid() {
@@ -112,7 +112,7 @@ start() {
     control_lock
     instance_lock
     clear_stale
-    "$EXE" "${ARGS[@]}" --check
+    "$EXE" --check
     local console="$APP_LOG_PATH/console-$(date +%F).log"
     if (( 10#$APP_LOG_RETENTION_DAYS > 0 )); then
         local cutoff candidate stamp
@@ -125,7 +125,7 @@ start() {
             fi
         done
     fi
-    ( exec 8>&-; exec nohup "$EXE" "${ARGS[@]}" --server --ready-file "$READY" </dev/null >>"$console" 2>&1 ) &
+    ( exec 8>&-; exec nohup "$EXE" --server --ready-file "$READY" </dev/null >>"$console" 2>&1 ) &
     record_pid "$!"
     local deadline=$((SECONDS + START_TIMEOUT))
     while ! is_ready; do
@@ -160,7 +160,7 @@ stop() {
     echo 'Stopped'
 }
 case "$ACTION" in
-    check) prepare; "$EXE" "${ARGS[@]}" --check ;;
+    check) prepare; "$EXE" --check ;;
     start) start ;;
     stop) stop ;;
     restart) stop; exec 8>&-; start ;;
@@ -172,10 +172,10 @@ case "$ACTION" in
         fi ;;
     run)
         prepare; control_lock; instance_lock; clear_stale
-        "$EXE" "${ARGS[@]}" --check
+        "$EXE" --check
         record_pid "$$"
         exec 8>&-
-        exec "$EXE" "${ARGS[@]}" --server --ready-file "$READY" ;;
+        exec "$EXE" --server --ready-file "$READY" ;;
     systemd-unit)
         # Reject roots requiring more systemd escaping than the template supports.
         [[ "$ROOT" != *$'\n'* && "$ROOT" != *'%'* && "$ROOT" != *'$'* && "$ROOT" != *'`'* && "$ROOT" != *'"'* && "$ROOT" != *'\'* ]] || die 'Path cannot be represented by this systemd template'

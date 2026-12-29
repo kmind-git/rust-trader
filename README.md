@@ -129,7 +129,7 @@ python tests/fix42_wire.py    # 字典来源与测试边界见 tests/README.md
 | **Linux（x86_64）** | GitHub Actions [release.yml](.github/workflows/release.yml) 产出 **musl 静态**候选包，包含有效配置、默认模板、`traderctl`、可选 systemd 模板、SHA256SUMS 与构建元数据；RHEL/CentOS 各目标系统运行兼容性待对应产物验收 |
 | **内网离线** | 手动准备 `cargo vendor` 源码及固定 Rust 1.98.1 工具链后离线编译；当前发布流程不生成离线源码包（见 [DEPLOY.md](DEPLOY.md)） |
 
-普通用户解压到可写目录、编辑 `configs/` 后执行 `./traderctl start`；`check / status / stop / restart` 使用同一安装实例。二进制默认配置和相对日志路径按安装根目录解析，显式 `-fix / -instruments / -file` 的相对路径仍按调用目录解析。品种配置无效时，在开放监听前退出；`exchange --check` 仅校验配置和日志可写性。运行日志与 FIX 日志分别按本地日期保存，配置入口为 `configs/runtime.env`。
+普通用户解压到可写目录，在 `configs/runtime.env` 按需修改 `BIND_IP`、`FIX_PORT` 和 `REST_PORT`，再执行 `./traderctl start`。`check / status / stop / restart` 使用同一安装实例。二进制默认配置和相对日志路径按安装根目录解析，显式 `-fix / -instruments / -file` 的相对路径仍按调用目录解析。品种配置无效时，在开放监听前退出；`exchange --check` 仅校验配置和日志可写性。运行日志与 FIX 日志分别按本地日期保存，配置入口为 `configs/runtime.env`。
 
 部署手册（普通用户启停、升级、systemd、防火墙、离线构建）：**[DEPLOY.md](DEPLOY.md)**
 打包与验收方案：[docs/linux-rhel76-packaging-plan.md](docs/linux-rhel76-packaging-plan.md)

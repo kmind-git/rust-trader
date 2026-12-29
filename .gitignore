@@ -5,3 +5,6 @@ logs
 dist
 vendor
 __pycache__
+
+/state/fix/
+*.seq/

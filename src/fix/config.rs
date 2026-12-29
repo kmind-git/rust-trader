@@ -60,6 +60,30 @@ pub enum ConfigError {
     },
 }
 
+impl ConfigError {
+    fn invalid(line: usize, message: impl Into<String>) -> Self {
+        Self::Invalid {
+            line,
+            message: message.into(),
+        }
+    }
+
+    fn missing(section: &str, key: &str) -> Self {
+        Self::Missing {
+            section: section.into(),
+            key: key.into(),
+        }
+    }
+
+    fn unsupported(key: &str, value: &str, message: &str) -> Self {
+        Self::Unsupported {
+            key: key.into(),
+            value: value.into(),
+            message: message.into(),
+        }
+    }
+}
+
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -112,98 +136,76 @@ impl SessionSettings {
     }
 
     pub fn required(&self, section: &str, key: &str) -> Result<&str, ConfigError> {
-        self.get(key).ok_or_else(|| ConfigError::Missing {
-            section: section.to_string(),
-            key: key.to_string(),
-        })
+        self.get(key)
+            .ok_or_else(|| ConfigError::missing(section, key))
     }
 
     /// Parse a QuickFIX boolean. QuickFIX settings use uppercase Y/N; other
     /// spellings are rejected rather than treated as false.
     pub fn bool(&self, key: &str, default: bool) -> Result<bool, ConfigError> {
-        match self.get(key) {
-            None => Ok(default),
-            Some("Y") => Ok(true),
-            Some("N") => Ok(false),
-            Some(value) => Err(ConfigError::Unsupported {
-                key: key.to_string(),
-                value: value.to_string(),
-                message: "expected Y or N".to_string(),
-            }),
-        }
+        self.get(key)
+            .map_or(Ok(default), |value| parse_bool(key, value))
     }
 
     pub fn required_bool(&self, section: &str, key: &str) -> Result<bool, ConfigError> {
-        match self.get(key) {
-            None => Err(ConfigError::Missing {
-                section: section.to_string(),
-                key: key.to_string(),
-            }),
-            Some("Y") => Ok(true),
-            Some("N") => Ok(false),
-            Some(value) => Err(ConfigError::Unsupported {
-                key: key.to_string(),
-                value: value.to_string(),
-                message: "expected Y or N".to_string(),
-            }),
-        }
+        parse_bool(key, self.required(section, key)?)
     }
 
     pub fn u16(&self, key: &str, default: u16) -> Result<u16, ConfigError> {
-        match self.get(key) {
-            None => Ok(default),
-            Some(value) => parse_u16(key, value),
-        }
+        self.get(key)
+            .map_or(Ok(default), |value| parse_u16(key, value))
     }
 
     pub fn required_u16(&self, section: &str, key: &str) -> Result<u16, ConfigError> {
-        let value = self.required(section, key)?;
-        parse_u16(key, value)
+        parse_u16(key, self.required(section, key)?)
     }
 
     pub fn u32(&self, key: &str, default: u32) -> Result<u32, ConfigError> {
-        match self.get(key) {
-            None => Ok(default),
-            Some(value) => parse_u32(key, value),
-        }
+        self.get(key)
+            .map_or(Ok(default), |value| parse_u32(key, value))
     }
 
     pub fn required_u32(&self, section: &str, key: &str) -> Result<u32, ConfigError> {
-        let value = self.required(section, key)?;
-        parse_u32(key, value)
+        parse_u32(key, self.required(section, key)?)
+    }
+
+    fn validate_allowed(
+        &self,
+        key: &str,
+        allowed: &[&str],
+        message: &str,
+    ) -> Result<(), ConfigError> {
+        if let Some(value) = self.get(key).filter(|value| !allowed.contains(value)) {
+            return Err(ConfigError::unsupported(key, value, message));
+        }
+        Ok(())
+    }
+}
+
+fn parse_bool(key: &str, value: &str) -> Result<bool, ConfigError> {
+    match value {
+        "Y" => Ok(true),
+        "N" => Ok(false),
+        _ => Err(ConfigError::unsupported(key, value, "expected Y or N")),
     }
 }
 
 fn parse_u16(key: &str, value: &str) -> Result<u16, ConfigError> {
-    let parsed = value.parse::<u16>().map_err(|_| ConfigError::Unsupported {
-        key: key.to_string(),
-        value: value.to_string(),
-        message: "expected an unsigned 16-bit integer".to_string(),
-    })?;
-    if parsed == 0 {
-        return Err(ConfigError::Unsupported {
-            key: key.to_string(),
-            value: value.to_string(),
-            message: "port must be between 1 and 65535".to_string(),
-        });
+    let error = |message| ConfigError::unsupported(key, value, message);
+    match value.parse() {
+        Ok(0) => Err(error("port must be between 1 and 65535")),
+        Ok(port) => Ok(port),
+        Err(_) => Err(error("expected an unsigned 16-bit integer")),
     }
-    Ok(parsed)
 }
 
 fn parse_u32(key: &str, value: &str) -> Result<u32, ConfigError> {
-    let parsed = value.parse::<u32>().map_err(|_| ConfigError::Unsupported {
-        key: key.to_string(),
-        value: value.to_string(),
-        message: "expected an unsigned 32-bit integer".to_string(),
-    })?;
-    if key == "HeartBtInt" && parsed == 0 {
-        return Err(ConfigError::Unsupported {
-            key: key.to_string(),
-            value: value.to_string(),
-            message: "must be greater than zero".to_string(),
-        });
+    let error = |message| ConfigError::unsupported(key, value, message);
+    match value.parse() {
+        Ok(0) if key == "HeartBtInt" => Err(error("must be greater than zero")),
+        Ok(number) => Ok(number),
+        Err(_) => Err(error("expected an unsigned 32-bit integer")),
     }
-    Ok(parsed)
 }
 
 /// Parsed settings file. `defaults` contains only `[DEFAULT]` values and
@@ -217,58 +219,52 @@ pub struct FixConfig {
 
 impl FixConfig {
     pub fn load<R: BufRead>(reader: R) -> Result<FixConfig, ConfigError> {
-        let mut defaults = HashMap::new();
-        let mut sessions: Vec<HashMap<String, String>> = Vec::new();
-        let mut section = Section::None;
+        let mut config = Self::default();
+        let mut section = None;
 
         for (line_index, raw_line) in reader.lines().enumerate() {
             let line_number = line_index + 1;
-            let line = raw_line?.trim().to_string();
+            let invalid = |message: &str| ConfigError::invalid(line_number, message);
+            let raw_line = raw_line?;
+            let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
                 continue;
             }
             if line.starts_with('[') {
-                if !line.ends_with(']') {
-                    return Err(ConfigError::Invalid {
-                        line: line_number,
-                        message: "section header must end with ]".to_string(),
-                    });
-                }
-                section = match line.as_str() {
-                    "[DEFAULT]" => Section::Default,
-                    "[SESSION]" => {
-                        sessions.push(HashMap::new());
-                        Section::Session(sessions.len() - 1)
+                section = Some(match line {
+                    "[DEFAULT]" => (&mut config.defaults, "[DEFAULT]"),
+                    "[SESSION]" => (
+                        config.sessions.push_mut(SessionSettings::default()),
+                        "[SESSION]",
+                    ),
+                    _ if !line.ends_with(']') => {
+                        return Err(invalid("section header must end with ]"))
                     }
                     _ => {
-                        return Err(ConfigError::Invalid {
-                            line: line_number,
-                            message: format!(
+                        return Err(ConfigError::invalid(
+                            line_number,
+                            format!(
                                 "unsupported section {line:?}; expected [DEFAULT] or [SESSION]"
                             ),
-                        })
+                        ));
                     }
-                };
+                });
                 continue;
             }
 
-            let (key, value) = line.split_once('=').ok_or_else(|| ConfigError::Invalid {
-                line: line_number,
-                message: "setting must use key=value syntax".to_string(),
-            })?;
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| invalid("setting must use key=value syntax"))?;
             let key = key.trim();
             let value = value.trim();
             if key.is_empty() {
-                return Err(ConfigError::Invalid {
-                    line: line_number,
-                    message: "setting key must not be empty".to_string(),
-                });
+                return Err(invalid("setting key must not be empty"));
             }
             if value.is_empty() {
-                return Err(ConfigError::Invalid {
-                    line: line_number,
-                    message: format!("setting {key:?} must not be empty"),
-                });
+                return Err(ConfigError::invalid(
+                    line_number,
+                    format!("setting {key:?} must not be empty"),
+                ));
             }
             if !KNOWN_KEYS.contains(&key) {
                 return Err(ConfigError::UnknownKey {
@@ -277,33 +273,18 @@ impl FixConfig {
                 });
             }
 
-            let target = match section {
-                Section::None => {
-                    return Err(ConfigError::Invalid {
-                        line: line_number,
-                        message: "setting appears before [DEFAULT] or [SESSION]".to_string(),
-                    })
-                }
-                Section::Default => &mut defaults,
-                Section::Session(index) => &mut sessions[index],
-            };
-            if target.contains_key(key) {
+            let (target, name) = section
+                .as_mut()
+                .ok_or_else(|| invalid("setting appears before [DEFAULT] or [SESSION]"))?;
+            if target.settings.insert(key.into(), value.into()).is_some() {
                 return Err(ConfigError::DuplicateKey {
                     line: line_number,
                     key: key.to_string(),
-                    section: section.name().to_string(),
+                    section: name.to_string(),
                 });
             }
-            target.insert(key.to_string(), value.to_string());
         }
 
-        let config = FixConfig {
-            defaults: SessionSettings { settings: defaults },
-            sessions: sessions
-                .into_iter()
-                .map(|settings| SessionSettings { settings })
-                .collect(),
-        };
         config.validate_values()?;
         Ok(config)
     }
@@ -316,28 +297,47 @@ impl FixConfig {
     /// Resolve one `[SESSION]` block by inheriting all DEFAULT values and
     /// applying its session-specific overrides.
     pub fn session(&self, index: usize) -> Option<SessionSettings> {
-        self.sessions.get(index).map(|session| {
-            let mut settings = self.defaults.settings.clone();
-            settings.extend(
-                session
-                    .settings
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
-            SessionSettings { settings }
-        })
+        self.sessions
+            .get(index)
+            .map(|session| self.resolve(session))
     }
 
     pub fn resolved_sessions(&self) -> Vec<SessionSettings> {
-        (0..self.sessions.len())
-            .filter_map(|index| self.session(index))
+        self.sessions
+            .iter()
+            .map(|session| self.resolve(session))
             .collect()
+    }
+
+    fn resolve(&self, session: &SessionSettings) -> SessionSettings {
+        let mut resolved = self.defaults.clone();
+        resolved.settings.extend(
+            session
+                .settings
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        resolved
+    }
+
+    fn session_value<'a>(&'a self, session: &'a SessionSettings, key: &str) -> Option<&'a str> {
+        session.get(key).or_else(|| self.defaults.get(key))
+    }
+
+    fn sessions_with_role(&self, role: &'static str) -> impl Iterator<Item = &SessionSettings> {
+        self.sessions
+            .iter()
+            .filter(move |session| self.session_value(session, "ConnectionType") == Some(role))
     }
 
     /// Resolve the single acceptor session. Multiple acceptors are an
     /// explicit configuration error so a binary cannot pick one silently.
     pub fn acceptor(&self) -> Result<SessionSettings, ConfigError> {
-        self.unique_role("acceptor")
+        self.unique_session(
+            "acceptor",
+            None,
+            "multiple acceptor sessions are not supported by this binary",
+        )
     }
 
     /// Resolve all declared acceptor sessions in file order. A listener may
@@ -345,92 +345,67 @@ impl FixConfig {
     /// returned identities for admission and reject incompatible ports or
     /// protocol versions before starting it.
     pub fn acceptors(&self) -> Vec<SessionSettings> {
-        self.resolved_sessions()
-            .into_iter()
-            .filter(|settings| settings.get("ConnectionType") == Some("acceptor"))
+        self.sessions_with_role("acceptor")
+            .map(|session| self.resolve(session))
             .collect()
     }
 
     /// Resolve one initiator session. `sender_comp_id` selects among multiple
     /// configured initiators when the command line supplies `-id`.
     pub fn initiator(&self, sender_comp_id: Option<&str>) -> Result<SessionSettings, ConfigError> {
-        let mut selected: Vec<SessionSettings> = self
-            .resolved_sessions()
-            .into_iter()
-            .filter(|settings| settings.get("ConnectionType") == Some("initiator"))
-            .collect();
-        if let Some(sender) = sender_comp_id {
-            selected.retain(|settings| settings.get("SenderCompID") == Some(sender));
-        }
-        match selected.as_slice() {
-            [only] => Ok(only.clone()),
-            [] => Err(ConfigError::Missing {
-                section: "[SESSION]".to_string(),
-                key: "initiator session".to_string(),
-            }),
-            _ => Err(ConfigError::Invalid {
-                line: 0,
-                message: "multiple initiator sessions match; specify -id".to_string(),
-            }),
-        }
+        self.unique_session(
+            "initiator",
+            sender_comp_id,
+            "multiple initiator sessions match; specify -id",
+        )
     }
 
     pub fn initiators(&self) -> Vec<SessionSettings> {
-        self.resolved_sessions()
-            .into_iter()
-            .filter(|settings| settings.get("ConnectionType") == Some("initiator"))
+        self.sessions_with_role("initiator")
+            .map(|session| self.resolve(session))
             .collect()
     }
 
-    /// Validate the implementation profile consumed by the current
-    /// in-memory session engine. QuickFIX accepts these switches in general,
-    /// but this application deliberately has no message store or sequence
-    /// recovery implementation yet. Startup must fail loudly instead of
-    /// claiming that those settings took effect.
+    /// Validate settings for the in-memory session engine, which resets on
+    /// logout and disconnect and uses the built-in FIX dictionary.
     pub fn validate_supported_runtime(settings: &SessionSettings) -> Result<(), ConfigError> {
-        if settings.bool("PersistMessages", true)? {
-            return Err(ConfigError::Unsupported {
-                key: "PersistMessages".to_string(),
-                value: "Y".to_string(),
-                message: "message persistence is not implemented; use PersistMessages=N"
-                    .to_string(),
-            });
-        }
-        if !settings.bool("ResetOnDisconnect", false)? {
-            return Err(ConfigError::Unsupported {
-                key: "ResetOnDisconnect".to_string(),
-                value: "N".to_string(),
-                message:
-                    "non-resetting disconnect recovery is not implemented; use ResetOnDisconnect=Y"
-                        .to_string(),
-            });
-        }
-        if !settings.bool("ResetOnLogout", false)? {
-            return Err(ConfigError::Unsupported {
-                key: "ResetOnLogout".to_string(),
-                value: "N".to_string(),
-                message: "non-resetting logout recovery is not implemented; use ResetOnLogout=Y"
-                    .to_string(),
-            });
-        }
-        if !settings.bool("UseDataDictionary", true)? {
-            return Err(ConfigError::Unsupported {
-                key: "UseDataDictionary".to_string(),
-                value: "N".to_string(),
-                message: "the built-in FIX.4.2 dictionary is required; use UseDataDictionary=Y"
-                    .to_string(),
-            });
-        }
-        if let Some(path) = settings.get("DataDictionary") {
-            if path != "FIX42.xml" && path != "builtin" {
-                return Err(ConfigError::Unsupported {
-                    key: "DataDictionary".to_string(),
-                    value: path.to_string(),
-                    message: "only the built-in FIX.4.2 profile is supported".to_string(),
-                });
+        for (key, default, expected, message) in [
+            (
+                "PersistMessages",
+                true,
+                false,
+                "message persistence is not implemented; use PersistMessages=N",
+            ),
+            (
+                "ResetOnDisconnect",
+                false,
+                true,
+                "non-resetting disconnect recovery is not implemented; use ResetOnDisconnect=Y",
+            ),
+            (
+                "ResetOnLogout",
+                false,
+                true,
+                "non-resetting logout recovery is not implemented; use ResetOnLogout=Y",
+            ),
+            (
+                "UseDataDictionary",
+                true,
+                true,
+                "the built-in FIX.4.2 dictionary is required; use UseDataDictionary=Y",
+            ),
+        ] {
+            let actual = settings.bool(key, default)?;
+            if actual != expected {
+                let value = if actual { "Y" } else { "N" };
+                return Err(ConfigError::unsupported(key, value, message));
             }
         }
-        Ok(())
+        settings.validate_allowed(
+            "DataDictionary",
+            &["FIX42.xml", "builtin"],
+            "only the built-in FIX.4.2 profile is supported",
+        )
     }
 
     /// Compatibility accessor for callers that only need DEFAULT values.
@@ -443,47 +418,37 @@ impl FixConfig {
         self.get(key).unwrap_or(default).to_string()
     }
 
-    fn unique_role(&self, role: &str) -> Result<SessionSettings, ConfigError> {
-        let selected: Vec<_> = self
-            .resolved_sessions()
-            .into_iter()
-            .filter(|settings| settings.get("ConnectionType") == Some(role))
-            .collect();
-        match selected.as_slice() {
-            [only] => Ok(only.clone()),
-            [] => Err(ConfigError::Missing {
-                section: "[SESSION]".to_string(),
-                key: format!("{role} session"),
-            }),
-            _ => Err(ConfigError::Invalid {
-                line: 0,
-                message: format!("multiple {role} sessions are not supported by this binary"),
-            }),
+    fn unique_session(
+        &self,
+        role: &'static str,
+        sender: Option<&str>,
+        multiple_message: &str,
+    ) -> Result<SessionSettings, ConfigError> {
+        let mut matching = self.sessions_with_role(role).filter(|session| {
+            sender.is_none_or(|sender| self.session_value(session, "SenderCompID") == Some(sender))
+        });
+        let session = matching
+            .next()
+            .ok_or_else(|| ConfigError::missing("[SESSION]", &format!("{role} session")))?;
+        if matching.next().is_some() {
+            return Err(ConfigError::invalid(0, multiple_message));
         }
+        Ok(self.resolve(session))
     }
 
     fn validate_values(&self) -> Result<(), ConfigError> {
-        let mut resolved = vec![self.defaults.clone()];
-        resolved.extend(self.resolved_sessions());
-        for settings in resolved {
-            if let Some(value) = settings.get("ConnectionType") {
-                if value != "acceptor" && value != "initiator" {
-                    return Err(ConfigError::Unsupported {
-                        key: "ConnectionType".to_string(),
-                        value: value.to_string(),
-                        message: "expected acceptor or initiator".to_string(),
-                    });
-                }
-            }
-            if let Some(value) = settings.get("BeginString") {
-                if value != "FIX.4.2" {
-                    return Err(ConfigError::Unsupported {
-                        key: "BeginString".to_string(),
-                        value: value.to_string(),
-                        message: "only the FIX.4.2 profile is implemented".to_string(),
-                    });
-                }
-            }
+        // The DEFAULT values are checked once before checking SESSION overrides.
+        for settings in std::iter::once(&self.defaults).chain(&self.sessions) {
+            settings.validate_allowed(
+                "ConnectionType",
+                &["acceptor", "initiator"],
+                "expected acceptor or initiator",
+            )?;
+            settings.validate_allowed(
+                "BeginString",
+                &["FIX.4.2"],
+                "only the FIX.4.2 profile is implemented",
+            )?;
             for key in [
                 "ResetOnLogout",
                 "ResetOnDisconnect",
@@ -492,17 +457,11 @@ impl FixConfig {
                 "Logging",
                 "DynamicSessions",
             ] {
-                if settings.get(key).is_some() {
-                    settings.bool(key, false)?;
-                }
+                settings.bool(key, false)?;
             }
-            if settings.get("HeartBtInt").is_some() {
-                settings.u32("HeartBtInt", 1)?;
-            }
+            settings.u32("HeartBtInt", 1)?;
             for key in ["SocketAcceptPort", "SocketConnectPort"] {
-                if settings.get(key).is_some() {
-                    settings.u16(key, 1)?;
-                }
+                settings.u16(key, 1)?;
             }
             for key in ["SenderCompID", "TargetCompID"] {
                 if let Some(value) = settings.get(key) {
@@ -513,60 +472,49 @@ impl FixConfig {
                 for target in value.split(',') {
                     let target = target.trim();
                     if target.is_empty() {
-                        return Err(ConfigError::Unsupported {
-                            key: "TargetCompIDs".to_string(),
-                            value: value.to_string(),
-                            message: "comma-separated IDs must not contain empty entries"
-                                .to_string(),
-                        });
+                        return Err(ConfigError::unsupported(
+                            "TargetCompIDs",
+                            value,
+                            "comma-separated IDs must not contain empty entries",
+                        ));
                     }
                     validate_comp_id("TargetCompIDs", target)?;
                 }
             }
         }
 
-        // FillPolicy is a process-global tiered-fill switch: exact values,
-        // [DEFAULT] only. A per-session occurrence is rejected even when it
-        // matches the default, so the engine never has to resolve per-session
-        // policies. Checked on the raw sections, not the resolved view, or
-        // normal DEFAULT inheritance would be rejected too. (tiered plan §3.6)
-        if let Some(value) = self.defaults.get("FillPolicy") {
-            if value != "Real" && value != "Tiered" {
-                return Err(ConfigError::Unsupported {
-                    key: "FillPolicy".to_string(),
-                    value: value.to_string(),
-                    message: "expected Real or Tiered in [DEFAULT]".to_string(),
-                });
-            }
-        }
-        for session in &self.sessions {
-            if let Some(value) = session.get("FillPolicy") {
-                return Err(ConfigError::Unsupported {
-                    key: "FillPolicy".to_string(),
-                    value: value.to_string(),
-                    message: "FillPolicy may only appear in [DEFAULT]".to_string(),
-                });
-            }
+        // FillPolicy is process-wide and belongs in DEFAULT (tiered plan §3.6).
+        self.defaults.validate_allowed(
+            "FillPolicy",
+            &["Real", "Tiered"],
+            "expected Real or Tiered in [DEFAULT]",
+        )?;
+        if let Some(value) = self
+            .sessions
+            .iter()
+            .find_map(|session| session.get("FillPolicy"))
+        {
+            return Err(ConfigError::unsupported(
+                "FillPolicy",
+                value,
+                "FillPolicy may only appear in [DEFAULT]",
+            ));
         }
 
-        // A settings file with sessions must identify each session. This
-        // catches a typo before a process starts.
         let mut identities = HashSet::new();
-        for (index, settings) in self.resolved_sessions().iter().enumerate() {
-            let section = format!("[SESSION] #{index}");
-            settings.required(&section, "ConnectionType")?;
-            settings.required(&section, "BeginString")?;
-            if let (Some(begin), Some(sender), Some(target)) = (
-                settings.get("BeginString"),
-                settings.get("SenderCompID"),
-                settings.get("TargetCompID"),
-            ) {
+        for (index, session) in self.sessions.iter().enumerate() {
+            let section = || format!("[SESSION] #{index}");
+            let get = |key| self.session_value(session, key);
+            let required = |key| get(key).ok_or_else(|| ConfigError::missing(&section(), key));
+            required("ConnectionType")?;
+            let begin = required("BeginString")?;
+            if let (Some(sender), Some(target)) = (get("SenderCompID"), get("TargetCompID")) {
                 let identity = format!("{begin}|{sender}|{target}");
                 if !identities.insert(identity) {
-                    return Err(ConfigError::Invalid {
-                        line: 0,
-                        message: format!("duplicate QuickFIX session identity in {section}"),
-                    });
+                    return Err(ConfigError::invalid(
+                        0,
+                        format!("duplicate QuickFIX session identity in {}", section()),
+                    ));
                 }
             }
         }
@@ -575,37 +523,14 @@ impl FixConfig {
 }
 
 fn validate_comp_id(key: &str, value: &str) -> Result<(), ConfigError> {
-    if value.is_empty()
-        || value.len() > 64
-        || !value.is_ascii()
-        || value
-            .chars()
-            .any(|c| c.is_ascii_control() || c.is_whitespace())
-    {
-        return Err(ConfigError::Unsupported {
-            key: key.to_string(),
-            value: value.to_string(),
-            message: "CompID must be 1-64 ASCII non-whitespace printable characters".to_string(),
-        });
+    if value.is_empty() || value.len() > 64 || value.bytes().any(|byte| !byte.is_ascii_graphic()) {
+        return Err(ConfigError::unsupported(
+            key,
+            value,
+            "CompID must be 1-64 ASCII non-whitespace printable characters",
+        ));
     }
     Ok(())
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Section {
-    None,
-    Default,
-    Session(usize),
-}
-
-impl Section {
-    fn name(self) -> &'static str {
-        match self {
-            Section::None => "<none>",
-            Section::Default => "[DEFAULT]",
-            Section::Session(_) => "[SESSION]",
-        }
-    }
 }
 
 #[cfg(test)]
@@ -632,7 +557,8 @@ SocketAcceptPort=5001
     #[test]
     fn fill_policy_rejects_unknown_values_case_sensitively() {
         for bad in ["tiered", "REAL", "Sim", "Auto"] {
-            let data = format!("[DEFAULT]
+            let data = format!(
+                "[DEFAULT]
 ConnectionType=acceptor
 BeginString=FIX.4.2
 FillPolicy={bad}
@@ -640,7 +566,8 @@ FillPolicy={bad}
 SenderCompID=GOX
 TargetCompID=CLIENT
 SocketAcceptPort=5001
-");
+"
+            );
             match FixConfig::load(data.as_bytes()) {
                 Err(ConfigError::Unsupported { key, .. }) => assert_eq!(key, "FillPolicy"),
                 other => panic!("FillPolicy={bad} should be rejected, got {other:?}"),

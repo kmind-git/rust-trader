@@ -1,6 +1,6 @@
 use crate::market_data::{MarketDataPublisher, MarketDataReader};
 use crate::queue as mpsc;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -197,19 +197,14 @@ pub struct NewOrder {
     pub quantity: Decimal,
 }
 
-/// the client-side record of a quote pair (bid & ask); re-quoting removes the
-/// old pair from the books. Mirrors quotePair.
-#[derive(Default)]
-struct QuotePair {
-    bid: Option<Order>,
-    ask: Option<Order>,
-}
-
 struct Session {
     orders: HashMap<OrderId, Order>,
-    quotes: HashMap<i64, QuotePair>,
+    // Quote legs have a fixed ID and can be located by their last prices.
+    quotes: HashMap<i64, [Decimal; 2]>,
     sender: Box<dyn ReportSink>,
 }
+
+type DayOrders = HashMap<String, HashSet<OrderId>>;
 
 /// The exchange engine serializes trading state under its caller's lock.
 /// Complete per-instrument snapshots are published independently for readers;
@@ -219,17 +214,16 @@ pub struct Engine {
     books: HashMap<i64, OrderBook>,
     sessions: BTreeMap<String, Session>,
     next_exchange_id: i32,
-    next_trade_id: i64,
     next_exec_id: u64,
     next_arrival: u64,
     sequence: u64,
     market_data: MarketDataPublisher,
     pending_market_data: HashMap<i64, u64>,
     stats_cache: HashMap<i64, Statistics>,
-    order_dates: HashMap<(String, OrderId), NaiveDate>,
+    order_dates: BTreeMap<NaiveDate, DayOrders>,
     fill_policy: FillPolicy,
     #[cfg(test)]
-    snapshot_builds: usize,
+    market_publications: usize,
 }
 
 impl Engine {
@@ -239,17 +233,16 @@ impl Engine {
             books: HashMap::new(),
             sessions: BTreeMap::new(),
             next_exchange_id: 0,
-            next_trade_id: 0,
             next_exec_id: 0,
             next_arrival: 0,
             sequence: 0,
             market_data: MarketDataPublisher::new(),
             pending_market_data: HashMap::new(),
             stats_cache: HashMap::new(),
-            order_dates: HashMap::new(),
+            order_dates: BTreeMap::new(),
             fill_policy: FillPolicy::Real,
             #[cfg(test)]
-            snapshot_builds: 0,
+            market_publications: 0,
         }
     }
 
@@ -289,7 +282,9 @@ impl Engine {
             quotes: HashMap::new(),
             sender: Box::new(sender),
         };
-        self.sessions.insert(id.to_string(), session);
+        if self.sessions.insert(id.to_owned(), session).is_some() {
+            self.forget_session_orders(id);
+        }
     }
 
     pub fn session_ids(&self) -> Vec<String> {
@@ -301,7 +296,7 @@ impl Engine {
         let Some(session) = self.sessions.remove(session_id) else {
             return;
         };
-        self.order_dates.retain(|(owner, _), _| owner != session_id);
+        self.forget_session_orders(session_id);
         let mut order_count = 0;
         let mut quote_count = 0;
         for (id, entry) in session.orders {
@@ -312,19 +307,8 @@ impl Engine {
             }
             self.record_market_data(entry.instrument_id, &[]);
         }
-        for (instrument_id, pair) in session.quotes {
-            for leg in [pair.bid, pair.ask] {
-                if let Some(order) = leg {
-                    if let Some(book) = self.books.get_mut(&instrument_id) {
-                        if book
-                            .remove(session_id, order.id, order.side, order.price)
-                            .is_ok()
-                        {
-                            quote_count += 1;
-                        }
-                    }
-                }
-            }
+        for (instrument_id, prices) in session.quotes {
+            quote_count += self.remove_quote(session_id, instrument_id, prices);
             self.record_market_data(instrument_id, &[]);
         }
         self.publish_market_data();
@@ -368,29 +352,57 @@ impl Engine {
     }
 
     fn expire_day_orders_at(&mut self, today: NaiveDate) {
-        let expired: Vec<_> = self
+        // Called for every FIX input. Within a trading day the oldest bucket
+        // is sufficient, regardless of how many orders a session retains.
+        if self
             .order_dates
-            .iter()
-            .filter(|(_, date)| **date < today)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for (session, id) in expired {
-            self.order_dates.remove(&(session.clone(), id));
-            let Some(mut order) = self.order(&session, id).cloned() else {
-                continue;
-            };
-            if !order.state.is_active() {
-                continue;
+            .first_key_value()
+            .is_none_or(|(&day, _)| day >= today)
+        {
+            return;
+        }
+        let current = self.order_dates.split_off(&today);
+        let expired = std::mem::replace(&mut self.order_dates, current);
+        for (session, ids) in expired.into_values().flatten() {
+            for id in ids {
+                let Some(mut order) = self
+                    .order(&session, id)
+                    .filter(|o| o.state.is_active())
+                    .cloned()
+                else {
+                    continue;
+                };
+                let _ = self.remove_from_book(
+                    &session,
+                    id,
+                    order.side,
+                    order.price,
+                    order.instrument_id,
+                );
+                order.state = OrderState::Expired;
+                order.remaining = Decimal::ZERO;
+                self.sync_record(&order);
+                self.record_market_data(order.instrument_id, &[]);
+                self.send_status_for(order, id, ExecType::Expired, None);
             }
-            let _ =
-                self.remove_from_book(&session, id, order.side, order.price, order.instrument_id);
-            order.state = OrderState::Expired;
-            order.remaining = Decimal::ZERO;
-            self.sync_record(&order);
-            self.record_market_data(order.instrument_id, &[]);
-            self.send_status_for(order, id, ExecType::Expired, None);
         }
         self.publish_market_data();
+    }
+
+    fn schedule_day_order(&mut self, session_id: &str, id: OrderId) {
+        self.order_dates
+            .entry(Utc::now().date_naive())
+            .or_default()
+            .entry(session_id.to_owned())
+            .or_default()
+            .insert(id);
+    }
+
+    fn forget_session_orders(&mut self, session_id: &str) {
+        self.order_dates.retain(|_, orders| {
+            orders.remove(session_id);
+            !orders.is_empty()
+        });
     }
 
     /// mirrors exchange.CreateOrder
@@ -415,83 +427,37 @@ impl Engine {
         // Tiered: validate the bounded fill plan before any state changes so
         // an over-limit request is a plain business reject with no side
         // effects. (plan §3.1)
-        let tiered_plan = match self.fill_policy {
-            FillPolicy::Real => None,
-            FillPolicy::Tiered => Some(tier_fill_plan(new.quantity)?),
-        };
+        let tiered_plan = self.tiered_plan(new.quantity)?;
         self.next_exchange_id += 1;
         self.next_arrival += 1;
-        let mut order = match new.order_type {
-            OrderType::Limit => Order::limit(
-                session_id,
-                new.id,
-                new.instrument_id,
-                new.side,
-                new.price,
-                new.quantity,
-                self.next_arrival,
-            ),
-            OrderType::Market => Order::market(
-                session_id,
-                new.id,
-                new.instrument_id,
-                new.side,
-                new.quantity,
-                self.next_arrival,
-            ),
+        // Tiered market orders use the same fixed price for the level and
+        // their fills. A Real market order uses its effective-price sentinel.
+        let price = match (new.order_type, self.fill_policy) {
+            (OrderType::Limit, _) => new.price,
+            (OrderType::Market, FillPolicy::Real) => Decimal::ZERO,
+            (OrderType::Market, FillPolicy::Tiered) => tiered_market_price(),
         };
+        let mut order = Order::limit(
+            session_id,
+            new.id,
+            new.instrument_id,
+            new.side,
+            price,
+            new.quantity,
+            self.next_arrival,
+        );
+        order.order_type = new.order_type;
         order.exchange_id = self.next_exchange_id.to_string();
-        // Tiered market orders carry their fixed fill price in the price
-        // field: it doubles as the book level key and LastPx, and keeps every
-        // removal path (which looks up by `order.price`) consistent.
-        if matches!(self.fill_policy, FillPolicy::Tiered) && order.order_type == OrderType::Market {
-            order.price = tiered_market_price();
-        }
 
-        let session = self
-            .sessions
-            .get_mut(session_id)
-            .ok_or(EngineError::OrderNotFound)?;
+        let session = self.sessions.get_mut(session_id).unwrap();
         session.orders.insert(order.id, order.clone());
-        self.order_dates
-            .insert((session_id.to_string(), order.id), Utc::now().date_naive());
-
-        match self.fill_policy {
-            FillPolicy::Real => {
-                let (mut trades, final_state) = self.add_to_book(order);
-                self.record_market_data(new.instrument_id, &trades);
-                self.publish_market_data();
-                self.send_trade_reports(&mut trades);
-                if let Some(final_order) = &final_state {
-                    self.sync_record(&final_order.clone());
-                    // status goes out when nothing traded, OR when a market order's
-                    // unfilled remainder was cancelled
-                    let remainder_cancelled = final_order.state == OrderState::Cancelled
-                        && new.order_type == OrderType::Market;
-                    if trades.is_empty() || remainder_cancelled {
-                        self.send_status(final_order.clone());
-                    }
-                }
-            }
-            FillPolicy::Tiered => {
-                let plan = tiered_plan.expect("tiered plan computed above");
-                let snapshot = match self.tiered_insert(session_id, new.instrument_id, order) {
-                    Ok(snapshot) => snapshot,
-                    Err(e) => {
-                        // publish any recorded book state before failing
-                        // the session. (plan §3.3)
-                        self.record_market_data(new.instrument_id, &[]);
-                        self.publish_market_data();
-                        return Err(e);
-                    }
-                };
-                self.send_status(snapshot.clone());
-                let result =
-                    self.tiered_fill_existing(session_id, new.instrument_id, &snapshot, &plan);
-                self.record_market_data(new.instrument_id, &[]);
-                self.publish_market_data();
-                result?;
-            }
+        self.schedule_day_order(session_id, order.id);
+        if let Some(plan) = tiered_plan {
+            let resting = self.tiered_insert(session_id, order)?;
+            self.send_status(resting.clone());
+            self.tiered_fill_existing(&resting, &plan)?;
+        } else {
+            self.match_order(order, true);
         }
         Ok(new.id)
     }
@@ -507,17 +473,10 @@ impl Engine {
         price: Decimal,
         quantity: Decimal,
     ) -> Result<(), EngineError> {
-        let order_type = {
-            let session = self
-                .sessions
-                .get(session_id)
-                .ok_or(EngineError::OrderNotFound)?;
-            session
-                .orders
-                .get(&orig_id)
-                .ok_or(EngineError::OrderNotFound)?
-                .order_type
-        };
+        let order_type = self
+            .order(session_id, orig_id)
+            .ok_or(EngineError::OrderNotFound)?
+            .order_type;
         self.modify_order_with_type(session_id, orig_id, new_id, order_type, price, quantity)
     }
 
@@ -534,17 +493,10 @@ impl Engine {
         price: Decimal,
         quantity: Decimal,
     ) -> Result<(), EngineError> {
-        let entry = {
-            let session = self
-                .sessions
-                .get(session_id)
-                .ok_or(EngineError::OrderNotFound)?;
-            session
-                .orders
-                .get(&orig_id)
-                .ok_or(EngineError::OrderNotFound)?
-                .clone()
-        };
+        let entry = self
+            .order(session_id, orig_id)
+            .ok_or(EngineError::OrderNotFound)?
+            .clone();
         if !entry.state.is_active() {
             return Err(EngineError::OrderIsNotActive);
         }
@@ -565,33 +517,15 @@ impl Engine {
         // Tiered: validate the bounded plan for the candidate remaining
         // quantity before removing the original order, so an over-limit
         // replace leaves the book untouched. (plan §3.1)
-        let tiered_plan = match self.fill_policy {
-            FillPolicy::Real => None,
-            FillPolicy::Tiered => Some(tier_fill_plan(quantity - entry.cum_quantity)?),
-        };
-
-        let _removed = match self.remove_from_book(
-            session_id,
-            orig_id,
-            entry.side,
-            entry.price,
-            instrument_id,
-        ) {
-            Ok(removed) => removed,
-            Err(_) => {
-                // order exists in the session but not in the book: report and ignore
-                let record = self
-                    .sessions
-                    .get(session_id)
-                    .unwrap()
-                    .orders
-                    .get(&orig_id)
-                    .unwrap()
-                    .clone();
-                self.send_status(record);
-                return Ok(());
-            }
-        };
+        let tiered_plan = self.tiered_plan(quantity - entry.cum_quantity)?;
+        if self
+            .remove_from_book(session_id, orig_id, entry.side, entry.price, instrument_id)
+            .is_err()
+        {
+            // Order exists in the session but not in the book: report and ignore.
+            self.send_status(entry);
+            return Ok(());
+        }
         // Preserve the logical removal version without constructing an
         // intermediate full book that will immediately be superseded.
         self.record_market_data(instrument_id, &[]);
@@ -622,64 +556,31 @@ impl Engine {
         let session = self.sessions.get_mut(session_id).unwrap();
         session.orders.remove(&orig_id);
         session.orders.insert(new_id, order.clone());
-        self.order_dates.remove(&(session_id.to_string(), orig_id));
-        self.order_dates
-            .insert((session_id.to_string(), new_id), Utc::now().date_naive());
-        self.sessions
-            .get_mut(session_id)
-            .unwrap()
-            .orders
-            .insert(new_id, order.clone());
-
-        // Tiered: rest the replacement before sending the Replaced event, so
-        // a book fault precedes any confirmation. The removal version is
-        // already recorded above; publish it on the error path too. (plan §3.3)
-        let tiered_snapshot = match self.fill_policy {
-            FillPolicy::Real => None,
-            FillPolicy::Tiered if !order.remaining.is_zero() => {
-                match self.tiered_insert(session_id, instrument_id, order.clone()) {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(e) => {
-                        self.record_market_data(instrument_id, &[]);
-                        self.publish_market_data();
-                        return Err(e);
-                    }
+        self.order_dates.retain(|_, day| {
+            if let Some(ids) = day.get_mut(session_id) {
+                ids.remove(&orig_id);
+                if ids.is_empty() {
+                    day.remove(session_id);
                 }
             }
-            FillPolicy::Tiered => None,
+            !day.is_empty()
+        });
+        self.schedule_day_order(session_id, new_id);
+
+        let replaced = |engine: &mut Self, order: Order| {
+            engine.send_status_for(order, new_id, ExecType::Replaced, Some(orig_id));
         };
-
-        self.send_status_for(order.clone(), new_id, ExecType::Replaced, Some(orig_id));
-
-        // A replacement with no remaining quantity has no book entry and no
-        // matching work.  It still receives the Replaced event above.
         if order.remaining.is_zero() {
+            replaced(self, order);
             self.publish_market_data();
-            return Ok(());
-        }
-
-        match self.fill_policy {
-            FillPolicy::Real => {
-                let (mut trades, final_state) = self.add_to_book(order);
-                self.record_market_data(instrument_id, &trades);
-                self.publish_market_data();
-                self.send_trade_reports(&mut trades);
-                if let Some(final_order) = &final_state {
-                    self.sync_record(&final_order.clone());
-                }
-            }
-            FillPolicy::Tiered => {
-                let snapshot = tiered_snapshot.expect("non-zero tiered rest computed above");
-                let result = self.tiered_fill_existing(
-                    session_id,
-                    instrument_id,
-                    &snapshot,
-                    tiered_plan.as_ref().expect("tiered plan computed above"),
-                );
-                self.record_market_data(instrument_id, &[]);
-                self.publish_market_data();
-                result?;
-            }
+        } else if let Some(plan) = tiered_plan {
+            // A book fault must precede the Replaced acknowledgement.
+            let resting = self.tiered_insert(session_id, order.clone())?;
+            replaced(self, order);
+            self.tiered_fill_existing(&resting, &plan)?;
+        } else {
+            replaced(self, order.clone());
+            self.match_order(order, false);
         }
         Ok(())
     }
@@ -699,17 +600,9 @@ impl Engine {
         cl_ord_id: OrderId,
     ) -> Result<(), EngineError> {
         self.validate_order_id(cl_ord_id)?;
-        let entry = {
-            let session = self
-                .sessions
-                .get(session_id)
-                .ok_or(EngineError::OrderNotFound)?;
-            session
-                .orders
-                .get(&orig_id)
-                .ok_or(EngineError::OrderNotFound)?
-                .clone()
-        };
+        let entry = self
+            .order(session_id, orig_id)
+            .ok_or(EngineError::OrderNotFound)?;
         if cl_ord_id != orig_id
             && self
                 .sessions
@@ -737,8 +630,7 @@ impl Engine {
             .unwrap()
             .orders
             .insert(orig_id, removed.clone());
-        self.record_market_data(instrument_id, &[]);
-        self.publish_market_data();
+        self.update_market_data(instrument_id, &[]);
         self.send_status_for(removed, cl_ord_id, ExecType::Cancelled, Some(orig_id));
         Ok(())
     }
@@ -773,41 +665,19 @@ impl Engine {
         if bid_price < Decimal::ZERO || ask_price < Decimal::ZERO {
             return Err(EngineError::InvalidPrice);
         }
-        let old_pair = {
-            let session = self
-                .sessions
-                .get_mut(session_id)
-                .ok_or(EngineError::OrderNotFound)?;
-            session.quotes.remove(&instrument_id).unwrap_or_default()
-        };
-        for leg in [old_pair.bid, old_pair.ask] {
-            if let Some(order) = leg {
-                let _ = self.remove_from_book(
-                    session_id,
-                    order.id,
-                    order.side,
-                    order.price,
-                    instrument_id,
-                );
-            }
+        let session = self
+            .sessions
+            .get_mut(session_id)
+            .ok_or(EngineError::OrderNotFound)?;
+        if let Some(prices) = session.quotes.insert(instrument_id, [bid_price, ask_price]) {
+            self.remove_quote(session_id, instrument_id, prices);
         }
 
-        let mut all_trades: Vec<RawTrade> = Vec::new();
-        let mut pair = QuotePair::default();
+        let mut all_trades = Vec::new();
 
-        for (price, quantity, side, exchange_id) in [
-            (
-                bid_price,
-                bid_quantity,
-                Side::Buy,
-                format!("quote.bid.{}", instrument_id),
-            ),
-            (
-                ask_price,
-                ask_quantity,
-                Side::Sell,
-                format!("quote.ask.{}", instrument_id),
-            ),
+        for (price, quantity, side, leg) in [
+            (bid_price, bid_quantity, Side::Buy, "bid"),
+            (ask_price, ask_quantity, Side::Sell, "ask"),
         ] {
             if price.is_zero() {
                 continue;
@@ -823,23 +693,13 @@ impl Engine {
                 quantity,
                 self.next_arrival,
             );
-            order.exchange_id = exchange_id;
-            let (trades, _) = self.add_to_book(order.clone());
+            order.exchange_id = format!("quote.{leg}.{instrument_id}");
+            let (trades, _) = self.add_to_book(order);
             all_trades.extend(trades);
-            match side {
-                Side::Buy => pair.bid = Some(order),
-                Side::Sell => pair.ask = Some(order),
-            }
         }
-        self.sessions
-            .get_mut(session_id)
-            .unwrap()
-            .quotes
-            .insert(instrument_id, pair);
 
-        self.record_market_data(instrument_id, &all_trades);
-        self.publish_market_data();
-        self.send_trade_reports(&mut all_trades);
+        self.update_market_data(instrument_id, &all_trades);
+        self.send_trade_reports(all_trades);
         Ok(())
     }
 
@@ -902,47 +762,72 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    fn tiered_plan(&self, remaining: Decimal) -> Result<Option<Vec<Decimal>>, EngineError> {
+        (self.fill_policy == FillPolicy::Tiered)
+            .then(|| tier_fill_plan(remaining))
+            .transpose()
+    }
+
     fn add_to_book(&mut self, order: Order) -> (Vec<RawTrade>, Option<Order>) {
         let instrument_id = order.instrument_id;
         let book = self
             .books
             .entry(instrument_id)
-            .or_insert_with(|| OrderBook::new(instrument_id));
+            .or_insert_with(|| OrderBook::with_depth_tracking(instrument_id));
         book.add(order)
+    }
+
+    fn match_order(&mut self, order: Order, acknowledge_new: bool) {
+        let instrument_id = order.instrument_id;
+        let (trades, final_state) = self.add_to_book(order);
+        self.update_market_data(instrument_id, &trades);
+        let traded = !trades.is_empty();
+        self.send_trade_reports(trades);
+        if let Some(order) = final_state {
+            self.sync_record(&order);
+            let cancelled_market =
+                order.order_type == OrderType::Market && order.state == OrderState::Cancelled;
+            if acknowledge_new && (!traded || cancelled_market) {
+                self.send_status(order);
+            }
+        }
     }
 
     /// Tiered only: rest `order` without matching and sync the session mirror
     /// with the actual book snapshot (Booked/PartialFill per cum). The engine
     /// serializes all access, so a book error here is invariant divergence.
     /// (plan §3.3)
-    fn tiered_insert(
-        &mut self,
-        session_id: &str,
-        instrument_id: i64,
-        order: Order,
-    ) -> Result<Order, EngineError> {
-        let snapshot = {
-            let book = self
-                .books
-                .entry(instrument_id)
-                .or_insert_with(|| OrderBook::new(instrument_id));
-            book.insert_only(order)
-                .map_err(|e| invariant_violation(session_id, instrument_id, &e))?
-        };
-        self.sync_record(&snapshot);
-        Ok(snapshot)
+    fn tiered_insert(&mut self, session_id: &str, order: Order) -> Result<Order, EngineError> {
+        let instrument_id = order.instrument_id;
+        match self
+            .books
+            .entry(instrument_id)
+            .or_insert_with(|| OrderBook::with_depth_tracking(instrument_id))
+            .insert_only(order)
+        {
+            Ok(snapshot) => {
+                self.sync_record(&snapshot);
+                Ok(snapshot)
+            }
+            Err(e) => {
+                self.update_market_data(instrument_id, &[]);
+                Err(invariant_violation(session_id, instrument_id, e))
+            }
+        }
     }
 
     /// Apply a precomputed tiered plan to an already-resting order. Only
     /// fills: no insertion, no New/Replaced ack, no re-derivation of the tier
     /// from the shrinking remaining quantity. (plan §3.3)
-    fn tiered_fill_existing(
-        &mut self,
-        session_id: &str,
-        instrument_id: i64,
-        order: &Order,
-        plan: &[Decimal],
-    ) -> Result<(), EngineError> {
+    fn tiered_fill_existing(&mut self, order: &Order, plan: &[Decimal]) -> Result<(), EngineError> {
+        let result = self.execute_tiered_fills(order, plan);
+        self.update_market_data(order.instrument_id, &[]);
+        result
+    }
+
+    fn execute_tiered_fills(&mut self, order: &Order, plan: &[Decimal]) -> Result<(), EngineError> {
+        let session_id = &order.session_id;
+        let instrument_id = order.instrument_id;
         for (index, chunk) in plan.iter().enumerate() {
             let filled = {
                 let book = self.books.get_mut(&instrument_id).ok_or_else(|| {
@@ -960,7 +845,7 @@ impl Engine {
                     invariant_violation(session_id, instrument_id, &format!("{e} (fill #{index})"))
                 })?
             };
-            self.send_fill(&filled, order.price, *chunk);
+            self.send_fill(filled, order.price, *chunk);
         }
         Ok(())
     }
@@ -981,20 +866,20 @@ impl Engine {
             .map_err(|_| EngineError::OrderNotFound)
     }
 
-    fn build_book(&mut self, instrument_id: i64) -> Book {
-        #[cfg(test)]
-        {
-            self.snapshot_builds += 1;
-        }
-        self.books
-            .entry(instrument_id)
-            .or_insert_with(|| OrderBook::new(instrument_id))
-            .build_book()
+    fn remove_quote(&mut self, session: &str, instrument: i64, [bid, ask]: [Decimal; 2]) -> usize {
+        [(Side::Buy, bid), (Side::Sell, ask)]
+            .into_iter()
+            .filter(|&(side, price)| {
+                !price.is_zero()
+                    && self
+                        .remove_from_book(session, QUOTE_ORDER_ID, side, price, instrument)
+                        .is_ok()
+            })
+            .count()
     }
 
-    /// Keep every logical sequence advance and trade, but defer constructing
-    /// full depth until the containing operation finishes. Intermediate
-    /// versions of the same instrument can then be coalesced safely.
+    /// Keep every logical sequence advance and trade. Publish only the final
+    /// state of each instrument affected by the operation.
     fn record_market_data(&mut self, instrument_id: i64, trades: &[RawTrade]) {
         self.sequence += 1;
         self.pending_market_data
@@ -1029,70 +914,56 @@ impl Engine {
         }
     }
 
+    fn update_market_data(&mut self, instrument_id: i64, trades: &[RawTrade]) {
+        self.record_market_data(instrument_id, trades);
+        self.publish_market_data();
+    }
+
     /// Synchronously publish the last version of each changed instrument.
     /// Readers see a complete old or new snapshot; they do not see an
     /// intermediate removal during replace/disconnect/expiry. No background
     /// consumer or later market event is needed to flush the final state.
     fn publish_market_data(&mut self) {
-        let mut pending = std::mem::take(&mut self.pending_market_data);
-        for (instrument_id, sequence) in pending.drain() {
-            let mut book = self.build_book(instrument_id);
-            book.sequence = sequence;
+        for (instrument_id, sequence) in self.pending_market_data.drain() {
+            let book = self
+                .books
+                .entry(instrument_id)
+                .or_insert_with(|| OrderBook::with_depth_tracking(instrument_id));
             let stats = self.stats_cache.get_mut(&instrument_id).unwrap();
-            let (bid_price, bid_qty) = book
-                .bids
-                .first()
-                .map(|level| (level.price, level.quantity))
-                .unwrap_or((Decimal::ZERO, Decimal::ZERO));
-            let (ask_price, ask_qty) = book
-                .asks
-                .first()
-                .map(|level| (level.price, level.quantity))
-                .unwrap_or((Decimal::ZERO, Decimal::ZERO));
-            stats.bid_price = bid_price;
-            stats.bid_qty = bid_qty;
-            stats.ask_price = ask_price;
-            stats.ask_qty = ask_qty;
-            self.market_data.publish(book, stats.clone());
-        }
-        // Reuse the small dirty map's capacity across commands.
-        self.pending_market_data = pending;
-    }
-
-    /// assign the batch trade id and push fill reports to both sides of every
-    /// trade (mirrors SendTrades + the shared tradeid per match batch)
-    fn send_trade_reports(&mut self, trades: &mut [RawTrade]) {
-        if trades.is_empty() {
-            return;
-        }
-        self.next_trade_id += 1;
-        let trade_id = self.next_trade_id;
-        for trade in trades.iter_mut() {
-            trade.trade_id = trade_id;
-            self.send_fill(&trade.buyer, trade.price, trade.quantity);
-            self.send_fill(&trade.seller, trade.price, trade.quantity);
-        }
-    }
-
-    fn send_fill(&mut self, order: &Order, last_price: Decimal, last_quantity: Decimal) {
-        // update the session's mirrored record for regular orders; quote legs
-        // (id 0) are not tracked in session.orders
-        if order.id != QUOTE_ORDER_ID {
-            if let Some(record) = self
-                .sessions
-                .get_mut(&order.session_id)
-                .and_then(|s| s.orders.get_mut(&order.id))
+            let top = |side| {
+                book.top_level(side)
+                    .map_or((Decimal::ZERO, Decimal::ZERO), |level| {
+                        (level.price, level.quantity)
+                    })
+            };
+            (stats.bid_price, stats.bid_qty) = top(Side::Buy);
+            (stats.ask_price, stats.ask_qty) = top(Side::Sell);
+            self.market_data.publish(
+                instrument_id,
+                sequence,
+                stats.clone(),
+                book.drain_depth_changes(),
+            );
+            #[cfg(test)]
             {
-                record.remaining = order.remaining;
-                record.cum_quantity = order.cum_quantity;
-                record.avg_price = order.avg_price;
-                record.state = order.state;
+                self.market_publications += 1;
             }
         }
+    }
+
+    fn send_trade_reports(&mut self, trades: Vec<RawTrade>) {
+        for trade in trades {
+            self.send_fill(trade.buyer, trade.price, trade.quantity);
+            self.send_fill(trade.seller, trade.price, trade.quantity);
+        }
+    }
+
+    fn send_fill(&mut self, order: Order, last_price: Decimal, last_quantity: Decimal) {
+        self.sync_record(&order);
         let symbol = self.symbol_for(order.instrument_id);
         let exec_id = self.next_exec_id();
         self.send(Report::Fill {
-            order: order.clone(),
+            order,
             symbol,
             last_price,
             last_quantity,
@@ -1111,7 +982,10 @@ impl Engine {
             .get_mut(&order.session_id)
             .and_then(|s| s.orders.get_mut(&order.id))
         {
-            *record = order.clone();
+            record.remaining = order.remaining;
+            record.cum_quantity = order.cum_quantity;
+            record.avg_price = order.avg_price;
+            record.state = order.state;
         }
     }
 
@@ -1121,7 +995,8 @@ impl Engine {
             OrderState::Rejected => ExecType::Rejected,
             _ => ExecType::New,
         };
-        self.send_status_for(order.clone(), order.id, exec_type, None);
+        let id = order.id;
+        self.send_status_for(order, id, exec_type, None);
     }
 
     fn send_status_for(

@@ -3,6 +3,7 @@
 # the format is:
 #
 # INSTRUMENT_ID SYMBOL
+# Internal spaces are significant, e.g. 900001 BRK B (no quotes).
 #
 # the INSTRUMENT_ID is the numeric ID used during market data dissemination
 # the INSTRUMENT_ID and SYMBOL must be unique

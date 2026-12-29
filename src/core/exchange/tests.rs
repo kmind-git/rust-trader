@@ -598,12 +598,12 @@ fn replacement_coalesces_depth_and_publishes_zero_remaining_without_later_work()
     }
     let reader = engine.market_data();
     let before = reader.snapshot("IBM").unwrap();
-    let builds = engine.snapshot_builds;
+    let publications = engine.market_publications;
     engine
         .modify_order("c", 2, 3, Decimal::from(101), Decimal::from(10))
         .unwrap();
     let replaced = reader.snapshot("IBM").unwrap();
-    assert_eq!(engine.snapshot_builds - builds, 1);
+    assert_eq!(engine.market_publications - publications, 1);
     assert_eq!(replaced.version, before.version + 2);
     assert_eq!(replaced.book.bids[0].price, Decimal::from(101));
     assert_eq!(replaced.book.bids[0].quantity, Decimal::from(6));
@@ -613,7 +613,7 @@ fn replacement_coalesces_depth_and_publishes_zero_remaining_without_later_work()
         .modify_order("c", 3, 4, Decimal::from(101), Decimal::from(4))
         .unwrap();
     let final_state = reader.snapshot("IBM").unwrap();
-    assert_eq!(engine.snapshot_builds - builds, 2);
+    assert_eq!(engine.market_publications - publications, 2);
     assert_eq!(final_state.version, replaced.version + 1);
     assert!(final_state.book.bids.is_empty());
     assert!(final_state.book.asks.is_empty());
@@ -627,7 +627,7 @@ fn replacement_coalesces_depth_and_publishes_zero_remaining_without_later_work()
 }
 
 #[test]
-fn disconnect_builds_once_per_instrument_and_keeps_logical_versions() {
+fn disconnect_publishes_once_per_instrument_and_keeps_logical_versions() {
     let mut engine = Engine::new();
     let a = engine.create_instrument("A");
     let b = engine.create_instrument("B");
@@ -653,9 +653,9 @@ fn disconnect_builds_once_per_instrument_and_keeps_logical_versions() {
     engine.cancel_order("c", 1).unwrap();
     let reader = engine.market_data();
     let version = engine.sequence;
-    let builds = engine.snapshot_builds;
+    let publications = engine.market_publications;
     engine.session_disconnect("c");
-    assert_eq!(engine.snapshot_builds - builds, 2);
+    assert_eq!(engine.market_publications - publications, 2);
     assert_eq!(engine.sequence, version + 8);
     let mut last_version = 0;
     for symbol in ["A", "B"] {
@@ -695,17 +695,17 @@ fn expiry_coalesces_per_instrument_without_losing_expiration_reports() {
             .unwrap();
     }
     let reader = engine.market_data();
-    let builds = engine.snapshot_builds;
+    let publications = engine.market_publications;
     let version = engine.sequence;
     let tomorrow = engine
         .order_dates
-        .values()
-        .max()
+        .keys()
+        .next_back()
         .unwrap()
         .succ_opt()
         .unwrap();
     engine.expire_day_orders_at(tomorrow);
-    assert_eq!(engine.snapshot_builds - builds, 2);
+    assert_eq!(engine.market_publications - publications, 2);
     assert_eq!(engine.sequence, version + 8);
     for symbol in ["A", "B"] {
         let snapshot = reader.snapshot(symbol).unwrap();
@@ -725,9 +725,52 @@ fn expiry_coalesces_per_instrument_without_losing_expiration_reports() {
         8
     );
     engine.expire_day_orders_at(tomorrow);
-    assert_eq!(engine.snapshot_builds - builds, 2);
+    assert_eq!(engine.market_publications - publications, 2);
     assert!(engine.pending_market_data.is_empty());
 }
+
+#[test]
+fn expiry_processes_only_older_days_after_replace_and_id_reuse() {
+    let mut engine = Engine::new();
+    let instrument_id = engine.create_instrument("IBM");
+    let (tx, reports) = mpsc::channel();
+    engine.register_session("c", tx);
+    let order = |id| NewOrder {
+        id,
+        instrument_id,
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        price: Decimal::ONE,
+        quantity: Decimal::ONE,
+    };
+
+    engine.create_order("c", order(1)).unwrap();
+    engine.create_order("c", order(2)).unwrap();
+    let (today, ids) = engine.order_dates.pop_first().unwrap();
+    engine.order_dates.insert(today.pred_opt().unwrap(), ids);
+    engine
+        .modify_order("c", 1, 3, Decimal::ONE, Decimal::ONE)
+        .unwrap();
+    engine.create_order("c", order(1)).unwrap();
+    let today = *engine.order_dates.last_key_value().unwrap().0;
+    let _ = reports.try_iter().count();
+
+    engine.expire_day_orders_at(today);
+    assert!(engine.order("c", 1).unwrap().state.is_active());
+    assert_eq!(engine.order("c", 2).unwrap().state, OrderState::Expired);
+    assert!(engine.order("c", 3).unwrap().state.is_active());
+    assert_eq!(engine.book("IBM").unwrap().bids[0].quantity, Decimal::TWO);
+    assert!(matches!(
+        reports.try_recv().unwrap(),
+        Report::Status {
+            exec_type: ExecType::Expired,
+            cl_ord_id: 2,
+            ..
+        }
+    ));
+    assert!(reports.try_recv().is_err());
+}
+
 // --- tiered fill policy (docs/tiered-fill-plan.md §5.1/5.2) ---
 
 fn dec(value: &str) -> Decimal {

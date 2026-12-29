@@ -4,13 +4,14 @@
 //! dispatches decoded messages.
 
 use crate::queue::{self as mpsc, Sender};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufReader, ErrorKind, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rust_decimal::Decimal;
 
@@ -21,6 +22,7 @@ use crate::core::order::{OrderId, OrderState, OrderType, Side};
 use super::codec::{self, msg_type, Inbound};
 use super::frame;
 use super::log::{LogConfig, SessionLog};
+use super::sequence_store::SequenceStore;
 
 // ---------- shared plumbing ----------
 
@@ -77,6 +79,12 @@ pub enum OutMsg {
     Shutdown,
 }
 
+impl OutMsg {
+    fn message(msg_type: &'static str, fields: Vec<(u32, String)>) -> Self {
+        Self::Message { msg_type, fields }
+    }
+}
+
 /// Move engine reports directly into the same bounded mailbox as session
 /// messages. There is no intermediate queue or reader-thread report pump.
 struct FixReportSink(Sender<OutMsg>);
@@ -102,7 +110,22 @@ struct WriterState {
     target_comp_id: String,
     seq: u64,
     log: SessionLog,
+    store: Option<Arc<SequenceStore>>,
     wire_ids: Option<Arc<Mutex<WireIdMap>>>,
+}
+
+impl WriterState {
+    fn frame(&mut self, kind: &'static str, fields: &[(u32, String)]) -> Vec<u8> {
+        self.seq = self.seq.saturating_add(1);
+        frame::frame(
+            &self.begin_string,
+            kind,
+            self.seq,
+            &self.sender_comp_id,
+            &self.target_comp_id,
+            fields,
+        )
+    }
 }
 
 /// FIX ClOrdID is a STRING. The matching engine currently uses an i32 key, so
@@ -110,8 +133,8 @@ struct WriterState {
 /// retain their value when possible for compatibility with the existing API.
 #[derive(Default)]
 struct WireIdMap {
-    wire_to_internal: HashMap<String, OrderId>,
-    internal_to_wire: HashMap<OrderId, String>,
+    wire_to_internal: HashMap<Arc<str>, OrderId>,
+    internal_to_wire: HashMap<OrderId, Arc<str>>,
     next_internal: OrderId,
 }
 
@@ -123,13 +146,14 @@ impl WireIdMap {
         }
     }
 
-    fn intern(&mut self, wire: &str) -> Result<OrderId, String> {
+    fn fresh(&mut self, wire: &str) -> Result<OrderId, String> {
         if wire.is_empty() {
             return Err("ClOrdID must not be empty".to_string());
         }
-        if let Some(id) = self.wire_to_internal.get(wire) {
-            return Ok(*id);
-        }
+        let wire = Arc::<str>::from(wire);
+        let Entry::Vacant(entry) = self.wire_to_internal.entry(wire.clone()) else {
+            return Err("duplicate ClOrdID".into());
+        };
         let preferred = wire
             .parse::<OrderId>()
             .ok()
@@ -153,55 +177,43 @@ impl WireIdMap {
                 }
             }
         };
-        self.wire_to_internal.insert(wire.to_string(), id);
-        self.internal_to_wire.insert(id, wire.to_string());
+        entry.insert(id);
+        self.internal_to_wire.insert(id, wire);
         Ok(id)
     }
 
-    fn wire_for(&self, id: OrderId) -> Option<String> {
-        self.internal_to_wire.get(&id).cloned()
+    fn wire_for(&self, id: OrderId) -> Option<&str> {
+        self.internal_to_wire.get(&id).map(Arc::as_ref)
     }
 }
 
-fn report_wire_id(report: &Report, ids: &Arc<Mutex<WireIdMap>>) -> Option<String> {
+fn translate_report_ids(report: &Report, fields: &mut [(u32, String)], ids: &Mutex<WireIdMap>) {
     // A status generated for a cancel/replace belongs to the request's fresh
     // ClOrdID, which is deliberately different from the order snapshot ID.
-    let order_id = match report {
-        Report::Status { cl_ord_id, .. } => *cl_ord_id,
-        Report::Fill { order, .. } => order.id,
+    let (request, original) = match report {
+        Report::Status {
+            cl_ord_id,
+            orig_cl_ord_id,
+            ..
+        } => (*cl_ord_id, *orig_cl_ord_id),
+        Report::Fill {
+            order,
+            orig_cl_ord_id,
+            ..
+        } => (order.id, *orig_cl_ord_id),
     };
-    ids.lock().ok().and_then(|map| map.wire_for(order_id))
-}
-
-/// `PossDupFlag(43)` and `OrigSendingTime(122)` are standard-header fields,
-/// while `frame::frame` intentionally exposes only the common header. GapFill
-/// is the one outbound message that needs them, so encode that header locally
-/// and keep all ordinary messages on the shared frame implementation.
-fn frame_gap_fill(
-    begin_string: &str,
-    msg_type: &str,
-    seq: u64,
-    sender: &str,
-    target: &str,
-    fields: &[(u32, String)],
-) -> Vec<u8> {
-    let mut body = String::new();
-    body.push_str(&format!("35={}\x01", msg_type));
-    body.push_str(&format!("34={}\x01", seq));
-    body.push_str(&format!("49={}\x01", sender));
-    body.push_str(&format!("56={}\x01", target));
-    body.push_str("43=Y\x01");
-    let timestamp = frame::utc_timestamp();
-    body.push_str(&format!("52={}\x01", timestamp));
-    body.push_str(&format!("122={}\x01", timestamp));
+    let ids = ids.lock().unwrap();
     for (tag, value) in fields {
-        body.push_str(&format!("{}={}\x01", tag, value));
+        let internal = match *tag {
+            codec::tags::CL_ORD_ID => Some(request),
+            codec::tags::ORIG_CL_ORD_ID => original,
+            _ => None,
+        };
+        if let Some(wire) = internal.and_then(|id| ids.wire_for(id)) {
+            value.clear();
+            value.push_str(wire);
+        }
     }
-    let mut message = format!("8={}\x019={}\x01", begin_string, body.len());
-    message.push_str(&body);
-    let checksum: u32 = message.bytes().map(u32::from).sum::<u32>() % 256;
-    message.push_str(&format!("10={:03}\x01", checksum));
-    message.into_bytes()
 }
 
 fn writer_loop(
@@ -222,19 +234,11 @@ fn writer_loop(
             },
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        let (out, close_after_write) = match out {
-            OutMsg::LogoutAndShutdown { fields } => (
-                OutMsg::Message {
-                    msg_type: "5",
-                    fields,
-                },
-                true,
-            ),
-            other => (other, false),
-        };
+        let close_after_write = matches!(out, OutMsg::LogoutAndShutdown { .. });
+        let previous = state.seq;
         let bytes = match out {
             OutMsg::Shutdown => break,
-            OutMsg::LogoutAndShutdown { .. } => unreachable!("normalized above"),
+            OutMsg::LogoutAndShutdown { fields } => state.frame(msg_type::LOGOUT, &fields),
             OutMsg::GapFill { begin_seq, end_seq } => {
                 let begin_seq = begin_seq.max(1);
                 let effective_end = if end_seq == 0 {
@@ -251,7 +255,7 @@ fn writer_loop(
                     begin_seq, new_seq
                 ));
                 state.seq = state.seq.max(effective_end);
-                frame_gap_fill(
+                frame::frame_gap_fill(
                     &state.begin_string,
                     msg_type::SEQUENCE_RESET,
                     begin_seq,
@@ -263,64 +267,43 @@ fn writer_loop(
                     ],
                 )
             }
-            OutMsg::Message { msg_type, fields } => {
-                state.seq = state.seq.saturating_add(1);
-                frame::frame(
-                    &state.begin_string,
-                    msg_type,
-                    state.seq,
-                    &state.sender_comp_id,
-                    &state.target_comp_id,
-                    &fields,
-                )
-            }
+            OutMsg::Message { msg_type, fields } => state.frame(msg_type, &fields),
             OutMsg::Report(report) => {
-                state.seq = state.seq.saturating_add(1);
                 let mut fields = codec::build_execution_report(&report);
                 if let Some(ids) = &state.wire_ids {
-                    for (tag, value) in &mut fields {
-                        if *tag == 41 {
-                            if let Ok(id) = value.parse::<i32>() {
-                                if let Some(wire) = ids.lock().unwrap().wire_for(id) {
-                                    *value = wire;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(wire_id) = report_wire_id(&report, ids) {
-                        if let Some((_, value)) = fields
-                            .iter_mut()
-                            .find(|(tag, _)| *tag == codec::tags::CL_ORD_ID)
-                        {
-                            *value = wire_id;
-                        }
-                    }
+                    translate_report_ids(&report, &mut fields, ids);
                 }
-                frame::frame(
-                    &state.begin_string,
-                    msg_type::EXECUTION_REPORT,
-                    state.seq,
-                    &state.sender_comp_id,
-                    &state.target_comp_id,
-                    &fields,
-                )
+                state.frame(msg_type::EXECUTION_REPORT, &fields)
             }
         };
-        state.log.outgoing(&String::from_utf8_lossy(&bytes));
-        if state.stream.write_all(&bytes).is_err() || state.stream.flush().is_err() {
+        // Reserve before writing to TCP so a peer can never see a number
+        // that will be reused after process exit. GapFill reuses old numbers.
+        if let Some(store) = &state.store {
+            if state.seq != previous {
+                if let Err(e) = store.sent(state.seq) {
+                    log::error!("cannot save outgoing FIX sequence: {e}");
+                    break;
+                }
+            }
+        }
+        state.log.outgoing_frame(&bytes);
+        if state.stream.write_all(&bytes).is_err() {
             break;
         }
         if close_after_write {
             break;
         }
     }
-    let _ = state.stream.shutdown(std::net::Shutdown::Both);
+    // Wake the reader on a write failure. The connection owner closes the
+    // write side after saving the cursors and releasing the session ID.
+    let _ = state.stream.shutdown(std::net::Shutdown::Read);
 }
 
 // ---------- acceptor (exchange side) ----------
 
 #[derive(Clone)]
 pub struct AcceptorConfig {
+    pub sequence_dir: std::path::PathBuf,
     pub port: u16,
     pub sender_comp_id: String,
     pub begin_string: String,
@@ -382,8 +365,7 @@ impl SequenceState {
     /// retained until the missing range is recovered; low sequence duplicates
     /// are accepted only when PossDupFlag=Y and are never replayed to the
     /// application.
-    fn classify(&mut self, msg: frame::FixMessage) -> Result<SequenceAction, String> {
-        let seq = parse_required_seq(&msg)?;
+    fn classify(&mut self, msg: frame::FixMessage, seq: u64) -> Result<SequenceAction, String> {
         if msg.msg_type() == Some(msg_type::SEQUENCE_RESET) {
             let new_seq = parse_required_u64(&msg, 36)?;
             if msg.get(123) != Some("Y")
@@ -422,8 +404,7 @@ impl SequenceState {
     /// Advance the inbound sequence for a message whose sequence is exactly
     /// `expected`. SequenceReset-GapFill jumps directly to NewSeqNo and does
     /// not consume the sequence range one-by-one.
-    fn advance(&mut self, msg: &frame::FixMessage) -> Result<(), String> {
-        let seq = parse_required_seq(msg)?;
+    fn advance(&mut self, msg: &frame::FixMessage, seq: u64) -> Result<(), String> {
         if seq != self.expected && msg.msg_type() != Some(msg_type::SEQUENCE_RESET) {
             return Err(format!(
                 "internal sequence mismatch: expected {}, got {}",
@@ -439,8 +420,7 @@ impl SequenceState {
                 ));
             }
             self.expected = new_seq;
-            let old = std::mem::take(&mut self.queued);
-            self.queued = old.into_iter().filter(|(n, _)| *n >= new_seq).collect();
+            self.queued = self.queued.split_off(&new_seq);
         } else {
             self.expected = self.expected.saturating_add(1);
         }
@@ -465,6 +445,10 @@ fn parse_required_u64(msg: &frame::FixMessage, tag: u32) -> Result<u64, String> 
     let value = msg
         .get(tag)
         .ok_or_else(|| format!("missing required tag {}", tag))?;
+    parse_positive(value, tag)
+}
+
+fn parse_positive(value: &str, tag: u32) -> Result<u64, String> {
     let parsed = value
         .parse::<u64>()
         .map_err(|_| format!("tag {} is not a valid positive integer", tag))?;
@@ -472,10 +456,6 @@ fn parse_required_u64(msg: &frame::FixMessage, tag: u32) -> Result<u64, String> 
         return Err(format!("tag {} must be positive", tag));
     }
     Ok(parsed)
-}
-
-fn parse_required_seq(msg: &frame::FixMessage) -> Result<u64, String> {
-    parse_required_u64(msg, 34)
 }
 
 fn parse_required_text(msg: &frame::FixMessage, tag: u32) -> Result<&str, String> {
@@ -498,8 +478,9 @@ fn parse_fix_timestamp(value: &str, tag: u32) -> Result<chrono::NaiveDateTime, S
         .map_err(|_| format!("tag {} is not a valid FIX timestamp", tag))
 }
 
-fn validate_timestamp_fields(msg: &frame::FixMessage) -> Result<(), String> {
-    let sending_time = parse_fix_timestamp(parse_required_text(msg, 52)?, 52)?;
+fn validate_session_fields(msg: &frame::FixMessage) -> Result<&str, String> {
+    let seq = validate_unique_header_tag(msg, 34)?;
+    let sending_time = parse_fix_timestamp(validate_unique_header_tag(msg, 52)?, 52)?;
     match msg.get(43) {
         None | Some("N") => {}
         Some("Y") => {
@@ -510,7 +491,7 @@ fn validate_timestamp_fields(msg: &frame::FixMessage) -> Result<(), String> {
         }
         Some(other) => return Err(format!("PossDupFlag(43) must be Y or N, got {}", other)),
     }
-    Ok(())
+    Ok(seq)
 }
 
 fn validate_unique_header_tag(msg: &frame::FixMessage, tag: u32) -> Result<&str, String> {
@@ -540,7 +521,7 @@ fn validate_header(
     if msg.begin_string != begin_string {
         return Err(format!("unsupported BeginString {}", msg.begin_string));
     }
-    let _ = validate_unique_header_tag(msg, 35)?;
+    validate_unique_header_tag(msg, 35)?;
     let sender = validate_unique_header_tag(msg, 49)?;
     let target = validate_unique_header_tag(msg, 56)?;
     if sender != expected_sender || target != expected_target {
@@ -549,10 +530,7 @@ fn validate_header(
             expected_sender, expected_target, sender, target
         ));
     }
-    let _ = validate_unique_header_tag(msg, 34)?;
-    let _ = validate_unique_header_tag(msg, 52)?;
-    validate_timestamp_fields(msg)?;
-    parse_required_seq(msg)
+    parse_positive(validate_session_fields(msg)?, 34)
 }
 
 fn validate_logon(
@@ -565,14 +543,12 @@ fn validate_logon(
     if msg.msg_type() != Some(msg_type::LOGON) {
         return Err("first message was not a Logon".to_string());
     }
-    let sender = validate_unique_header_tag(msg, 49)?.to_string();
+    let sender = validate_unique_header_tag(msg, 49)?;
     let target = validate_unique_header_tag(msg, 56)?;
     if target != cfg.sender_comp_id {
         return Err(format!("logon for unknown target {}", target));
     }
-    let _ = validate_unique_header_tag(msg, 34)?;
-    let _ = validate_unique_header_tag(msg, 52)?;
-    validate_timestamp_fields(msg)?;
+    let seq = validate_session_fields(msg)?;
     if parse_required_text(msg, codec::tags::ENCRYPT_METHOD)? != "0" {
         return Err("only EncryptMethod=0 is supported".to_string());
     }
@@ -580,8 +556,7 @@ fn validate_logon(
     if heart > u32::MAX as u64 {
         return Err("HeartBtInt is too large".to_string());
     }
-    let seq = parse_required_seq(msg)?;
-    Ok((sender, heart as u32, seq))
+    Ok((sender.to_string(), heart as u32, parse_positive(seq, 34)?))
 }
 
 fn parse_resend_range(msg: &frame::FixMessage) -> Result<(u64, u64), String> {
@@ -597,16 +572,202 @@ fn parse_resend_range(msg: &frame::FixMessage) -> Result<(u64, u64), String> {
     Ok((begin, end))
 }
 
-struct SessionReservation {
-    active: Arc<Mutex<HashSet<String>>>,
-    id: String,
+fn request_resend(tx: &Sender<OutMsg>, begin_seq: u64) {
+    let _ = tx.send(OutMsg::message(
+        msg_type::RESEND_REQUEST,
+        vec![(7, begin_seq.to_string()), (16, "0".into())],
+    ));
 }
 
-impl Drop for SessionReservation {
-    fn drop(&mut self) {
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(&self.id);
+type FixReader = frame::FrameReader<BufReader<TcpStream>>;
+
+struct PeerHeader<'a> {
+    begin_string: &'a str,
+    sender: &'a str,
+    target: &'a str,
+}
+
+enum ReadEnd {
+    Closed,
+    Logout(String),
+}
+
+struct Received {
+    kind: String,
+    inbound: Inbound,
+    sequence: u64,
+}
+
+/// Shared inbound sequencing, heartbeat and wire validation for both roles.
+struct SessionReader<'a> {
+    store: Option<&'a SequenceStore>,
+    wire: FixReader,
+    log: &'a SessionLog,
+    peer: PeerHeader<'a>,
+    sequence: SequenceState,
+    last_received: Instant,
+    pending_test: Option<(String, Instant)>,
+    probe_after: Duration,
+    close_after: Duration,
+    initiator: bool,
+    expect_logon_response: bool,
+}
+
+impl<'a> SessionReader<'a> {
+    fn new(
+        wire: FixReader,
+        log: &'a SessionLog,
+        peer: PeerHeader<'a>,
+        sequence: SequenceState,
+        heart: u32,
+        initiator: bool,
+    ) -> Self {
+        let (probe_after, close_after) = peer_timeouts(heart);
+        Self {
+            store: None,
+            wire,
+            log,
+            peer,
+            sequence,
+            last_received: Instant::now(),
+            pending_test: None,
+            probe_after,
+            close_after,
+            initiator,
+            expect_logon_response: initiator,
         }
+    }
+
+    fn save_received(&self) -> Result<(), ReadEnd> {
+        if let Some(store) = self.store {
+            store.received(self.sequence.expected - 1).map_err(|e| {
+                log::error!("cannot save incoming FIX sequence: {e}");
+                ReadEnd::Closed
+            })?;
+        }
+        Ok(())
+    }
+
+    fn receive(
+        &mut self,
+        tx: &Sender<OutMsg>,
+        allow_probe: impl FnOnce() -> bool,
+    ) -> Result<Option<Received>, ReadEnd> {
+        if self
+            .pending_test
+            .as_ref()
+            .is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+        {
+            let reason = if self.initiator {
+                "TestRequest timeout"
+            } else {
+                "TestRequest was not answered"
+            };
+            return Err(ReadEnd::Logout(reason.into()));
+        }
+        let msg = if let Some(queued) = self.sequence.take_ready() {
+            queued
+        } else {
+            match self.wire.read_buffered_message() {
+                Ok(Some(msg)) => {
+                    self.log.incoming(&msg.raw);
+                    self.last_received = Instant::now();
+                    msg
+                }
+                Ok(None) => return Err(ReadEnd::Closed),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if self.pending_test.is_none()
+                        && self.last_received.elapsed() >= self.probe_after
+                        && allow_probe()
+                    {
+                        let prefix = if self.initiator {
+                            "client-probe"
+                        } else {
+                            "probe"
+                        };
+                        let id = format!("{prefix}-{}", self.sequence.expected);
+                        let _ = tx.send(OutMsg::message(
+                            msg_type::TEST_REQUEST,
+                            codec::build_test_request(&id),
+                        ));
+                        self.pending_test = Some((id, Instant::now() + self.close_after));
+                    }
+                    return Ok(None);
+                }
+                Err(e) => {
+                    self.log.incoming_bytes(self.wire.buffered_bytes());
+                    self.log.event(&e.to_string());
+                    return Err(ReadEnd::Closed);
+                }
+            }
+        };
+        let seq = validate_header(
+            &msg,
+            self.peer.begin_string,
+            self.peer.sender,
+            self.peer.target,
+        )
+        .map_err(ReadEnd::Logout)?;
+        if self.expect_logon_response {
+            if !matches!(msg.msg_type(), Some(msg_type::LOGON | msg_type::LOGOUT)) {
+                return Err(ReadEnd::Logout("expected Logon response".into()));
+            }
+            self.expect_logon_response = false;
+        }
+        let msg = match self.sequence.classify(msg, seq).map_err(ReadEnd::Logout)? {
+            SequenceAction::Ready(msg) => msg,
+            SequenceAction::Duplicate => return Ok(None),
+            SequenceAction::Gap { request_from } => {
+                if let Some(begin) = request_from {
+                    request_resend(tx, begin);
+                }
+                return Ok(None);
+            }
+        };
+        let inbound = match codec::decode(&msg) {
+            Ok(inbound) => inbound,
+            Err(reason) => {
+                // Rejected messages consume one sequence without applying
+                // unvalidated SequenceReset fields to the recovery cursor.
+                self.sequence.expected = self.sequence.expected.saturating_add(1);
+                self.save_received()?;
+                send_session_reject(tx, Some(seq), msg.msg_type(), 5, &reason);
+                return Ok(None);
+            }
+        };
+        self.sequence.advance(&msg, seq).map_err(ReadEnd::Logout)?;
+        self.save_received()?;
+        match inbound {
+            Inbound::Heartbeat => {
+                if self
+                    .pending_test
+                    .as_ref()
+                    .is_some_and(|(id, _)| msg.get(112) == Some(id))
+                {
+                    self.pending_test = None;
+                }
+            }
+            Inbound::TestRequest { test_req_id } => {
+                let _ = tx.send(OutMsg::message(
+                    msg_type::HEARTBEAT,
+                    codec::build_heartbeat(Some(&test_req_id)),
+                ));
+            }
+            Inbound::ResendRequest => {
+                let (begin_seq, end_seq) = parse_resend_range(&msg).unwrap();
+                let _ = tx.send(OutMsg::GapFill { begin_seq, end_seq });
+            }
+            Inbound::SequenceReset { .. } => {}
+            _ => {
+                return Ok(Some(Received {
+                    // The wire parser requires MsgType as the first body field.
+                    kind: msg.fields.into_iter().next().unwrap().1,
+                    inbound,
+                    sequence: seq,
+                }));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -755,10 +916,10 @@ fn send_cancel_reject(
 
 fn rejected_execution_fields(
     cl_ord_id: &str,
-    orig_cl_ord_id: Option<&str>,
     symbol: &str,
     side: Side,
     order_type: OrderType,
+    price: Decimal,
     quantity: Decimal,
     reason: &str,
 ) -> Vec<(u32, String)> {
@@ -767,7 +928,7 @@ fn rejected_execution_fields(
         "REJ-{}",
         NEXT_REJECT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
-    let mut fields = vec![
+    vec![
         (codec::tags::ORDER_ID, "0".to_string()),
         (codec::tags::EXEC_ID, exec_id),
         (codec::tags::EXEC_TRANS_TYPE, "0".to_string()),
@@ -786,16 +947,13 @@ fn rejected_execution_fields(
         ),
         (codec::tags::LEAVES_QTY, "0".to_string()),
         (codec::tags::CUM_QTY, "0".to_string()),
-        (codec::tags::PRICE, "0".to_string()),
+        (codec::tags::PRICE, codec::fix_decimal(price)),
         (codec::tags::CL_ORD_ID, cl_ord_id.to_string()),
         (codec::tags::SYMBOL, symbol.to_string()),
         (codec::tags::TEXT, reason.to_string()),
         (codec::tags::TRANSACT_TIME, frame::utc_timestamp()),
-    ];
-    if let Some(orig) = orig_cl_ord_id {
-        fields.push((codec::tags::ORIG_CL_ORD_ID, orig.to_string()));
-    }
-    fields
+        (6, "0".into()),
+    ]
 }
 
 /// blocking accept loop; spawn this on its own thread
@@ -806,8 +964,12 @@ pub fn run_acceptor(engine: Arc<Mutex<Engine>>, cfg: AcceptorConfig) -> std::io:
 
 /// Validate and bind before other services are exposed or readiness published.
 pub fn bind_acceptor(cfg: &AcceptorConfig) -> std::io::Result<TcpListener> {
+    bind_acceptor_on(cfg, Ipv4Addr::UNSPECIFIED.into())
+}
+
+pub fn bind_acceptor_on(cfg: &AcceptorConfig, ip: IpAddr) -> std::io::Result<TcpListener> {
     validate_acceptor_config(cfg)?;
-    TcpListener::bind(("0.0.0.0", cfg.port))
+    TcpListener::bind((ip, cfg.port))
 }
 
 /// Run an already-bound listener so startup can coordinate REST/FIX readiness.
@@ -817,16 +979,14 @@ pub fn run_acceptor_on(
     listener: TcpListener,
 ) -> std::io::Result<()> {
     log::info!("FIX acceptor listening on port {}", cfg.port);
-    let active_sessions = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let cfg = Arc::new(cfg);
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
                 let engine = Arc::clone(&engine);
                 let cfg = cfg.clone();
-                let active_sessions = Arc::clone(&active_sessions);
                 std::thread::spawn(move || {
-                    if let Err(e) = handle_acceptor_connection(stream, engine, cfg, active_sessions)
-                    {
+                    if let Err(e) = handle_acceptor_connection(stream, engine, cfg) {
                         log::warn!("connection ended: {}", e);
                     }
                 });
@@ -840,14 +1000,13 @@ pub fn run_acceptor_on(
 fn handle_acceptor_connection(
     mut stream: TcpStream,
     engine: Arc<Mutex<Engine>>,
-    cfg: AcceptorConfig,
-    active_sessions: Arc<Mutex<HashSet<String>>>,
+    cfg: Arc<AcceptorConfig>,
 ) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(LOGON_READ_TIMEOUT))?;
     stream.set_write_timeout(Some(LOGON_READ_TIMEOUT))?;
     let mut reader = frame::FrameReader::new(BufReader::new(stream.try_clone()?));
-    let logon = match reader.read_message()? {
+    let logon = match reader.read_buffered_message()? {
         Some(m) => m,
         None => return Ok(()),
     };
@@ -887,17 +1046,35 @@ fn handle_acceptor_connection(
         return Ok(());
     }
     let session_id = format!("{}:{}->{}", cfg.begin_string, cfg.sender_comp_id, client);
-    let _reservation = {
-        let mut active = active_sessions.lock().unwrap();
-        if !active.insert(session_id.clone()) {
-            direct_logout(&mut stream, "session already active");
-            return Ok(());
-        }
-        SessionReservation {
-            active: Arc::clone(&active_sessions),
-            id: session_id.clone(),
-        }
+    // Preserve fresh-session compatibility for 34=1 without tag 141.
+    let resume = logon_seq > 1 || logon.get(141) == Some("N");
+    let Some((store, cursors)) = SequenceStore::open(
+        &cfg.sequence_dir,
+        &cfg.begin_string,
+        &cfg.sender_comp_id,
+        &client,
+        resume,
+    )?
+    else {
+        direct_logout(&mut stream, "session already active");
+        return Ok(());
     };
+    let store = Arc::new(store);
+    let expected = cursors.received.saturating_add(1);
+    if logon_seq < expected {
+        let seq = cursors.sent.saturating_add(1);
+        store.sent(seq)?;
+        let reason = format!("MsgSeqNum too low, expecting {expected} but received {logon_seq}");
+        stream.write_all(&frame::frame(
+            &cfg.begin_string,
+            msg_type::LOGOUT,
+            seq,
+            &cfg.sender_comp_id,
+            &client,
+            &[(58, reason)],
+        ))?;
+        return Ok(());
+    }
     let log_config = cfg.session_logs.get(&client).unwrap_or(&cfg.log);
     let session_log = if log_config.enabled {
         SessionLog::new(
@@ -920,13 +1097,17 @@ fn handle_acceptor_connection(
         .set_read_timeout(Some(SOCKET_POLL))?;
     let ids = Arc::new(Mutex::new(WireIdMap::new()));
     let (tx, rx) = mpsc::channel();
+    if logon_seq == expected {
+        store.received(logon_seq)?;
+    }
     let writer_state = WriterState {
         stream: stream.try_clone()?,
         begin_string: cfg.begin_string.clone(),
         sender_comp_id: cfg.sender_comp_id.clone(),
         target_comp_id: client.clone(),
-        seq: 0,
+        seq: cursors.sent,
         log: session_log.clone(),
+        store: Some(store.clone()),
         wire_ids: Some(ids.clone()),
     };
     let failed = tx.failure_flag();
@@ -937,33 +1118,30 @@ fn handle_acceptor_connection(
     if logon.get(141) == Some("Y") {
         ack.push((141, "Y".into()));
     }
-    let _ = tx.send(OutMsg::Message {
-        msg_type: "A",
-        fields: ack,
-    });
-    let symbols = engine.lock().unwrap().all_symbols();
-    for symbol in &symbols {
-        let id = engine
-            .lock()
-            .unwrap()
-            .instrument_by_symbol(symbol)
-            .unwrap()
-            .id;
-        let mut fields = codec::build_security_definition("bootstrap", symbol, id);
-        fields.iter_mut().find(|(t, _)| *t == 393).unwrap().1 = symbols.len().to_string();
-        let _ = tx.send(OutMsg::Message {
-            msg_type: "d",
-            fields,
-        });
+    let _ = tx.send(OutMsg::message(msg_type::LOGON, ack));
+    let instruments = {
+        let engine = engine.lock().unwrap();
+        engine
+            .all_symbols()
+            .into_iter()
+            .map(|symbol| {
+                let id = engine.instrument_by_symbol(&symbol).unwrap().id;
+                (symbol, id)
+            })
+            .collect::<Vec<_>>()
+    };
+    for (symbol, id) in &instruments {
+        let mut fields = codec::build_security_definition("bootstrap", symbol, *id);
+        fields.iter_mut().find(|(t, _)| *t == 393).unwrap().1 = instruments.len().to_string();
+        let _ = tx.send(OutMsg::message(msg_type::SECURITY_DEFINITION, fields));
     }
-    let mut sequence = SequenceState::new(if logon_seq == 1 { 2 } else { 1 });
-    if logon_seq > 1 {
+    let mut sequence = SequenceState::new(expected);
+    if logon_seq > expected {
         sequence.queued.insert(logon_seq, logon);
-        sequence.resend_from = Some(1);
-        let _ = tx.send(OutMsg::Message {
-            msg_type: "2",
-            fields: vec![(7, "1".into()), (16, "0".into())],
-        });
+        sequence.resend_from = Some(expected);
+        request_resend(&tx, expected);
+    } else {
+        sequence.expected = expected.saturating_add(1);
     }
     // Establish the Logon/bootstrap output order before exposing this session
     // as a report destination. All later application events use this mailbox.
@@ -971,12 +1149,21 @@ fn handle_acceptor_connection(
         .lock()
         .unwrap()
         .register_session_sink(&session_id, FixReportSink(tx.clone()));
-    let (probe_after, close_after) = peer_timeouts(heart);
-    let mut last_received = std::time::Instant::now();
-    let mut pending_test: Option<(String, std::time::Instant)> = None;
+    let mut reader = SessionReader::new(
+        reader,
+        &session_log,
+        PeerHeader {
+            begin_string: &cfg.begin_string,
+            sender: &client,
+            target: &cfg.sender_comp_id,
+        },
+        sequence,
+        heart,
+        false,
+    );
+    reader.store = Some(&store);
     let mut logout_fields = None;
-    // Reason captured by handle_business when an engine book invariant
-    // fails: replaces the generic queue-overflow log line. (tiered plan §3.5)
+    // Book failures carry a more specific cause than queue overflow.
     let mut book_fault: Option<String> = None;
     loop {
         if tx.failed() {
@@ -988,106 +1175,25 @@ fn handle_acceptor_connection(
             break;
         }
         engine.lock().unwrap().expire_day_orders();
-        if pending_test
-            .as_ref()
-            .is_some_and(|(_, deadline)| std::time::Instant::now() >= *deadline)
-        {
-            logout_fields = Some(vec![(58, "TestRequest was not answered".into())]);
-            break;
-        }
-        let queued = sequence.take_ready();
-        let from_queue = queued.is_some();
-        let received = match queued {
-            Some(m) => Ok(Some(m)),
-            None => reader.read_message(),
-        };
-        let msg = match received {
-            Ok(Some(m)) => m,
-            Ok(None) => break,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if pending_test.is_none() && last_received.elapsed() >= probe_after {
-                    let id = format!("probe-{}", sequence.expected);
-                    let _ = tx.send(OutMsg::Message {
-                        msg_type: "1",
-                        fields: codec::build_test_request(&id),
-                    });
-                    pending_test = Some((id, std::time::Instant::now() + close_after));
-                }
-                continue;
-            }
-            Err(e) => {
-                session_log.incoming_bytes(reader.buffered_bytes());
-                session_log.event(&e.to_string());
+        let Received {
+            kind,
+            inbound,
+            sequence,
+        } = match reader.receive(&tx, || true) {
+            Ok(Some(received)) => received,
+            Ok(None) => continue,
+            Err(ReadEnd::Closed) => break,
+            Err(ReadEnd::Logout(reason)) => {
+                logout_fields = Some(vec![(58, reason)]);
                 break;
             }
         };
-        if !from_queue {
-            session_log.incoming(&msg.raw);
-            last_received = std::time::Instant::now();
-        }
-        if let Err(e) = validate_header(&msg, &cfg.begin_string, &client, &cfg.sender_comp_id) {
-            logout_fields = Some(vec![(58, e)]);
-            break;
-        }
-        let msg = match sequence.classify(msg) {
-            Ok(SequenceAction::Ready(m)) => m,
-            Ok(SequenceAction::Duplicate) => continue,
-            Ok(SequenceAction::Gap { request_from }) => {
-                if let Some(n) = request_from {
-                    let _ = tx.send(OutMsg::Message {
-                        msg_type: "2",
-                        fields: vec![(7, n.to_string()), (16, "0".into())],
-                    });
-                }
-                continue;
-            }
-            Err(e) => {
-                logout_fields = Some(vec![(58, e)]);
-                break;
-            }
-        };
-        let decoded = codec::decode(&msg);
-        // Invalid messages consume their sequence but must not modify the
-        // recovery cursor using unvalidated SequenceReset fields.
-        if decoded.is_err() {
-            sequence.expected += 1;
-            let reason = decoded.unwrap_err();
-            send_session_reject(&tx, msg.seq(), msg.msg_type(), 5, &reason);
-            continue;
-        }
-        if let Err(e) = sequence.advance(&msg) {
-            logout_fields = Some(vec![(58, e)]);
-            break;
-        }
-        if msg.msg_type() == Some("0")
-            && pending_test
-                .as_ref()
-                .is_some_and(|(id, _)| msg.get(112) == Some(id))
-        {
-            pending_test = None;
-        }
-        match decoded.unwrap() {
-            Inbound::Heartbeat | Inbound::SequenceReset { .. } => {}
-            Inbound::TestRequest { test_req_id } => {
-                let _ = tx.send(OutMsg::Message {
-                    msg_type: "0",
-                    fields: codec::build_heartbeat(Some(&test_req_id)),
-                });
-            }
-            Inbound::ResendRequest => {
-                let (begin_seq, end_seq) = parse_resend_range(&msg).unwrap();
-                let _ = tx.send(OutMsg::GapFill { begin_seq, end_seq });
-            }
+        match inbound {
             Inbound::Logout => {
                 logout_fields = Some(vec![]);
                 break;
             }
-            Inbound::Logon { .. } if logon_seq > 1 && msg.seq() == Some(logon_seq) => {}
+            Inbound::Logon { .. } if logon_seq > expected && sequence == logon_seq => {}
             Inbound::SessionReject { reason } | Inbound::BusinessReject { reason } => {
                 session_log.event(&reason)
             }
@@ -1095,34 +1201,34 @@ fn handle_acceptor_connection(
                 if matches!(kind.as_str(), "c" | "H" | "V" | "R" | "a" | "e" | "g") {
                     send_business_reject(
                         &tx,
-                        msg.seq(),
+                        Some(sequence),
                         &kind,
                         3,
                         "message not supported by this profile",
                     );
                 } else {
-                    send_message_reject(&tx, msg.seq(), &kind, "invalid or unsupported MsgType");
+                    send_message_reject(
+                        &tx,
+                        Some(sequence),
+                        &kind,
+                        "invalid or unsupported MsgType",
+                    );
                 }
             }
             inbound @ (Inbound::NewOrderSingle { .. }
             | Inbound::CancelRequest { .. }
             | Inbound::CancelReplace { .. }
             | Inbound::MassQuote { .. }) => {
-                if let Some(fault) = handle_business(
-                    &mut engine.lock().unwrap(),
-                    &session_id,
-                    &tx,
-                    inbound,
-                    &ids,
-                    msg.seq(),
-                ) {
+                if let Some(fault) =
+                    handle_business(&mut engine.lock().unwrap(), &session_id, &tx, inbound, &ids)
+                {
                     book_fault = Some(fault);
                 }
             }
             _ => send_business_reject(
                 &tx,
-                msg.seq(),
-                msg.msg_type().unwrap(),
+                Some(sequence),
+                &kind,
                 3,
                 "message not accepted in this direction",
             ),
@@ -1139,7 +1245,10 @@ fn handle_acceptor_connection(
             let _ = tx.send(OutMsg::Shutdown);
         }
     }
-    let _ = writer.join();
+    writer
+        .join()
+        .map_err(|_| std::io::Error::other("FIX writer panicked"))?;
+    drop(store);
     session_log.event("Disconnected");
     Ok(())
 }
@@ -1157,21 +1266,12 @@ fn propagate_engine_fault(tx: &Sender<OutMsg>, error: EngineError) -> String {
     }
 }
 
-fn fresh_id(ids: &Arc<Mutex<WireIdMap>>, wire: &str) -> Result<i32, String> {
-    let mut ids = ids.lock().unwrap();
-    if ids.wire_to_internal.contains_key(wire) {
-        return Err("duplicate ClOrdID".into());
-    }
-    ids.intern(wire)
-}
-
 fn handle_business(
     engine: &mut Engine,
     session: &str,
     tx: &Sender<OutMsg>,
     inbound: Inbound,
-    ids: &Arc<Mutex<WireIdMap>>,
-    _seq: Option<u64>,
+    ids: &Mutex<WireIdMap>,
 ) -> Option<String> {
     match inbound {
         Inbound::NewOrderSingle {
@@ -1183,7 +1283,7 @@ fn handle_business(
             quantity,
         } => {
             let result = (|| {
-                let id = fresh_id(ids, &cl_ord_id)?;
+                let id = ids.lock().unwrap().fresh(&cl_ord_id)?;
                 let instrument_id = engine
                     .instrument_by_symbol(&symbol)
                     .ok_or("unknown symbol")?
@@ -1208,33 +1308,48 @@ fn handle_business(
                     // invariant fault already flagged: no business reject
                     return Some(e);
                 }
-                let mut fields = rejected_execution_fields(
-                    &cl_ord_id, None, &symbol, side, order_type, quantity, &e,
+                let fields = rejected_execution_fields(
+                    &cl_ord_id, &symbol, side, order_type, price, quantity, &e,
                 );
-                fields.push((6, "0".into()));
-                if let Some((_, v)) = fields.iter_mut().find(|(t, _)| *t == 44) {
-                    *v = codec::fix_decimal(price);
-                }
-                let _ = tx.send(OutMsg::Message {
-                    msg_type: "8",
-                    fields,
-                });
+                let _ = tx.send(OutMsg::message(msg_type::EXECUTION_REPORT, fields));
             }
         }
-        Inbound::CancelRequest {
-            cl_ord_id,
-            orig_cl_ord_id,
-            symbol,
-            side,
-        } => {
+        inbound @ (Inbound::CancelRequest { .. } | Inbound::CancelReplace { .. }) => {
+            let (cl_ord_id, orig_cl_ord_id, symbol, side, replacement) = match inbound {
+                Inbound::CancelRequest {
+                    cl_ord_id,
+                    orig_cl_ord_id,
+                    symbol,
+                    side,
+                } => (cl_ord_id, orig_cl_ord_id, symbol, side, None),
+                Inbound::CancelReplace {
+                    cl_ord_id,
+                    orig_cl_ord_id,
+                    symbol,
+                    side,
+                    order_type,
+                    price,
+                    quantity,
+                } => (
+                    cl_ord_id,
+                    orig_cl_ord_id,
+                    symbol,
+                    side,
+                    Some((order_type, price, quantity)),
+                ),
+                _ => unreachable!(),
+            };
+            let (request, original) = {
+                let mut ids = ids.lock().unwrap();
+                let request = ids.fresh(&cl_ord_id);
+                (
+                    request,
+                    ids.wire_to_internal.get(orig_cl_ord_id.as_str()).copied(),
+                )
+            };
             let result = (|| {
-                let request = fresh_id(ids, &cl_ord_id)?;
-                let original = *ids
-                    .lock()
-                    .unwrap()
-                    .wire_to_internal
-                    .get(&orig_cl_ord_id)
-                    .ok_or("unknown original ClOrdID")?;
+                let request = request?;
+                let original = original.ok_or("unknown original ClOrdID")?;
                 let order = engine.order(session, original).ok_or("unknown order")?;
                 let instrument = engine
                     .instrument_by_symbol(&symbol)
@@ -1242,9 +1357,13 @@ fn handle_business(
                 if order.side != side || order.instrument_id != instrument.id {
                     return Err("symbol/side differs from original order".into());
                 }
-                engine
-                    .cancel_order_with_id(session, original, request)
-                    .map_err(|e| propagate_engine_fault(tx, e))
+                match replacement {
+                    Some((order_type, price, quantity)) => engine.modify_order_with_type(
+                        session, original, request, order_type, price, quantity,
+                    ),
+                    None => engine.cancel_order_with_id(session, original, request),
+                }
+                .map_err(|e| propagate_engine_fault(tx, e))
             })();
             if let Err(e) = result {
                 if tx.failed() {
@@ -1254,60 +1373,8 @@ fn handle_business(
                     tx,
                     &cl_ord_id,
                     &orig_cl_ord_id,
-                    "1",
-                    ids.lock()
-                        .unwrap()
-                        .wire_to_internal
-                        .get(&orig_cl_ord_id)
-                        .copied()
-                        .and_then(|id| engine.order(session, id)),
-                    &e,
-                );
-            }
-        }
-        Inbound::CancelReplace {
-            cl_ord_id,
-            orig_cl_ord_id,
-            symbol,
-            side,
-            order_type,
-            price,
-            quantity,
-        } => {
-            let result = (|| {
-                let request = fresh_id(ids, &cl_ord_id)?;
-                let original = *ids
-                    .lock()
-                    .unwrap()
-                    .wire_to_internal
-                    .get(&orig_cl_ord_id)
-                    .ok_or("unknown original ClOrdID")?;
-                let order = engine.order(session, original).ok_or("unknown order")?;
-                let instrument = engine
-                    .instrument_by_symbol(&symbol)
-                    .ok_or("unknown symbol")?;
-                if order.side != side || order.instrument_id != instrument.id {
-                    return Err("symbol/side differs from original order".into());
-                }
-                engine
-                    .modify_order_with_type(session, original, request, order_type, price, quantity)
-                    .map_err(|e| propagate_engine_fault(tx, e))
-            })();
-            if let Err(e) = result {
-                if tx.failed() {
-                    return Some(e);
-                }
-                send_cancel_reject(
-                    tx,
-                    &cl_ord_id,
-                    &orig_cl_ord_id,
-                    "2",
-                    ids.lock()
-                        .unwrap()
-                        .wire_to_internal
-                        .get(&orig_cl_ord_id)
-                        .copied()
-                        .and_then(|id| engine.order(session, id)),
+                    if replacement.is_some() { "2" } else { "1" },
+                    original.and_then(|id| engine.order(session, id)),
                     &e,
                 );
             }
@@ -1448,9 +1515,6 @@ impl Initiator {
         let stream = TcpStream::connect((cfg.host.as_str(), cfg.port)).map_err(ConnectError::Io)?;
         stream.set_nodelay(true).map_err(ConnectError::Io)?;
         stream
-            .set_read_timeout(Some(SOCKET_POLL))
-            .map_err(ConnectError::Io)?;
-        stream
             .set_write_timeout(Some(LOGON_READ_TIMEOUT))
             .map_err(ConnectError::Io)?;
         let read_stream = stream.try_clone().map_err(ConnectError::Io)?;
@@ -1477,21 +1541,19 @@ impl Initiator {
             target_comp_id: cfg.target_comp_id.clone(),
             seq: 0,
             log,
+            store: None,
             wire_ids: None,
         };
         let heart = cfg.heart_bt_int;
         let failed = tx.failure_flag();
         let writer_thread = std::thread::spawn(move || {
-            writer_loop(writer_state, rx, Duration::from_secs(heart as u64), failed)
+            writer_loop(writer_state, rx, Duration::from_secs(heart as u64), failed);
         });
         let reader_shared = shared.clone();
         let reader_tx = tx.clone();
         let reader_thread =
             std::thread::spawn(move || initiator_reader(reader, reader_shared, reader_tx, cfg));
-        let _ = tx.send(OutMsg::Message {
-            msg_type: "A",
-            fields: codec::build_logon(heart),
-        });
+        let _ = tx.send(OutMsg::message(msg_type::LOGON, codec::build_logon(heart)));
         let mut initiator = Initiator {
             shared,
             cmd_tx: tx,
@@ -1510,10 +1572,10 @@ impl Initiator {
     fn stop_threads(&mut self) {
         let _ = self.cmd_tx.send(OutMsg::Shutdown);
         let _ = self.control.shutdown(std::net::Shutdown::Both);
-        if let Some(handle) = self.reader_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.writer_thread.take() {
+        for handle in [self.reader_thread.take(), self.writer_thread.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = handle.join();
         }
         self.shared.connected.reset();
@@ -1538,10 +1600,7 @@ impl Initiator {
     pub fn disconnect(&mut self) {
         if self.shared.connected.get() && !self.shared.logout_requested.get() {
             self.shared.logout_requested.set();
-            let _ = self.cmd_tx.send(OutMsg::Message {
-                msg_type: "5",
-                fields: vec![],
-            });
+            let _ = self.cmd_tx.send(OutMsg::message(msg_type::LOGOUT, vec![]));
             self.shared.logged_out.wait_for(LOGON_READ_TIMEOUT);
         }
         self.stop_threads();
@@ -1555,18 +1614,26 @@ impl Initiator {
         }
     }
 
-    pub fn create_order(
+    fn allocate_order_id(&self) -> OrderId {
+        let mut next = self.next_order.lock().unwrap();
+        *next += 1;
+        *next
+    }
+
+    fn order_terms(&self, id: OrderId) -> Result<(String, Side), ()> {
+        let orders = self.shared.orders.lock().unwrap();
+        let record = orders.get(&id).ok_or(())?;
+        Ok((record.symbol.clone(), record.side))
+    }
+
+    fn record_order(
         &self,
+        id: OrderId,
         symbol: &str,
         side: Side,
-        order_type: OrderType,
         price: Decimal,
         quantity: Decimal,
-    ) -> Result<OrderId, ()> {
-        self.require_connected().map_err(|_| ())?;
-        let mut next_order = self.next_order.lock().unwrap();
-        *next_order += 1;
-        let id = *next_order;
+    ) {
         self.shared.orders.lock().unwrap().insert(
             id,
             OrderView {
@@ -1580,7 +1647,25 @@ impl Initiator {
                 state: OrderState::New,
             },
         );
-        drop(next_order);
+    }
+
+    fn send(&self, kind: &'static str, fields: Vec<(u32, String)>) -> Result<(), ()> {
+        self.cmd_tx
+            .send(OutMsg::message(kind, fields))
+            .map_err(|_| ())
+    }
+
+    pub fn create_order(
+        &self,
+        symbol: &str,
+        side: Side,
+        order_type: OrderType,
+        price: Decimal,
+        quantity: Decimal,
+    ) -> Result<OrderId, ()> {
+        self.require_connected()?;
+        let id = self.allocate_order_id();
+        self.record_order(id, symbol, side, price, quantity);
         let fields = codec::build_new_order_single(
             codec::OrderIdForWire(id.to_string()),
             symbol,
@@ -1589,46 +1674,16 @@ impl Initiator {
             price,
             quantity,
         );
-        self.cmd_tx
-            .send(OutMsg::Message {
-                msg_type: msg_type::NEW_ORDER_SINGLE,
-                fields,
-            })
-            .map_err(|_| ())?;
+        self.send(msg_type::NEW_ORDER_SINGLE, fields)?;
         Ok(id)
     }
 
     pub fn modify_order(&self, id: OrderId, price: Decimal, quantity: Decimal) -> Result<(), ()> {
-        self.require_connected().map_err(|_| ())?;
-        let (symbol, side) = {
-            let orders = self.shared.orders.lock().unwrap();
-            let record = orders.get(&id).ok_or(())?;
-            (record.symbol.clone(), record.side)
-        };
-        // the cancel-replace request carries a fresh ClOrdID which becomes the
-        // replacement order's id; track it alongside the original (which will
-        // receive a Cancelled report)
-        let req_id = {
-            let mut next_order = self.next_order.lock().unwrap();
-            *next_order += 1;
-            *next_order
-        };
-        {
-            let mut orders = self.shared.orders.lock().unwrap();
-            orders.insert(
-                req_id,
-                OrderView {
-                    id: req_id,
-                    exchange_id: String::new(),
-                    symbol: symbol.clone(),
-                    side,
-                    price,
-                    quantity,
-                    remaining: quantity,
-                    state: OrderState::New,
-                },
-            );
-        }
+        self.require_connected()?;
+        let (symbol, side) = self.order_terms(id)?;
+        // The replacement uses a fresh ClOrdID and can receive its own reports.
+        let req_id = self.allocate_order_id();
+        self.record_order(req_id, &symbol, side, price, quantity);
         let fields = codec::build_cancel_replace(
             &id.to_string(),
             &req_id.to_string(),
@@ -1637,39 +1692,16 @@ impl Initiator {
             price,
             quantity,
         );
-        self.cmd_tx
-            .send(OutMsg::Message {
-                msg_type: msg_type::ORDER_CANCEL_REPLACE_REQUEST,
-                fields,
-            })
-            .map_err(|_| ())
+        self.send(msg_type::ORDER_CANCEL_REPLACE_REQUEST, fields)
     }
 
     pub fn cancel_order(&self, id: OrderId) -> Result<(), ()> {
-        self.require_connected().map_err(|_| ())?;
-        let record = {
-            let orders = self.shared.orders.lock().unwrap();
-            let record = orders.get(&id).ok_or(())?.clone();
-            record
-        };
-        // fresh ClOrdID for the cancel request; OrigClOrdID points at the order
-        let req_id = {
-            let mut next_order = self.next_order.lock().unwrap();
-            *next_order += 1;
-            *next_order
-        };
-        let fields = codec::build_cancel_request(
-            &id.to_string(),
-            &req_id.to_string(),
-            &record.symbol,
-            record.side,
-        );
-        self.cmd_tx
-            .send(OutMsg::Message {
-                msg_type: msg_type::ORDER_CANCEL_REQUEST,
-                fields,
-            })
-            .map_err(|_| ())
+        self.require_connected()?;
+        let (symbol, side) = self.order_terms(id)?;
+        let req_id = self.allocate_order_id();
+        let fields =
+            codec::build_cancel_request(&id.to_string(), &req_id.to_string(), &symbol, side);
+        self.send(msg_type::ORDER_CANCEL_REQUEST, fields)
     }
 
     pub fn quote(
@@ -1680,15 +1712,10 @@ impl Initiator {
         ask_price: Decimal,
         ask_quantity: Decimal,
     ) -> Result<(), ()> {
-        self.require_connected().map_err(|_| ())?;
+        self.require_connected()?;
         let fields =
             codec::build_mass_quote(symbol, bid_price, bid_quantity, ask_price, ask_quantity);
-        self.cmd_tx
-            .send(OutMsg::Message {
-                msg_type: msg_type::MASS_QUOTE,
-                fields,
-            })
-            .map_err(|_| ())
+        self.send(msg_type::MASS_QUOTE, fields)
     }
 }
 
@@ -1699,145 +1726,57 @@ impl Drop for Initiator {
 }
 
 fn initiator_reader(
-    mut reader: frame::FrameReader<BufReader<TcpStream>>,
+    reader: FixReader,
     shared: Arc<InitiatorShared>,
     tx: Sender<OutMsg>,
     cfg: InitiatorConfig,
 ) {
-    let mut sequence = SequenceState::new(1);
-    let started = std::time::Instant::now();
-    let mut first = true;
-    let mut last_received = started;
-    let (probe_after, close_after) = peer_timeouts(cfg.heart_bt_int);
-    let mut pending: Option<(String, std::time::Instant)> = None;
+    let started = Instant::now();
+    let mut reader = SessionReader::new(
+        reader,
+        &shared.log,
+        PeerHeader {
+            begin_string: SUPPORTED_BEGIN_STRING,
+            sender: &cfg.target_comp_id,
+            target: &cfg.sender_comp_id,
+        },
+        SequenceState::new(1),
+        cfg.heart_bt_int,
+        true,
+    );
+    let mut logged_on = false;
     loop {
-        if tx.failed() {
+        if tx.failed() || (!logged_on && started.elapsed() >= LOGON_READ_TIMEOUT) {
             break;
         }
-        if !shared.logged_in.get() && started.elapsed() >= LOGON_READ_TIMEOUT {
-            break;
-        }
-        if pending
-            .as_ref()
-            .is_some_and(|(_, deadline)| std::time::Instant::now() >= *deadline)
-        {
-            send_session_logout(&tx, "TestRequest timeout");
-            break;
-        }
-        let queued = sequence.take_ready();
-        let from_queue = queued.is_some();
-        let received = match queued {
-            Some(m) => Ok(Some(m)),
-            None => reader.read_message(),
-        };
-        let msg = match received {
-            Ok(Some(m)) => m,
-            Ok(None) => break,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                if shared.logged_in.get()
-                    && !shared.logout_requested.get()
-                    && pending.is_none()
-                    && last_received.elapsed() >= probe_after
-                {
-                    let id = format!("client-probe-{}", sequence.expected);
-                    let _ = tx.send(OutMsg::Message {
-                        msg_type: "1",
-                        fields: codec::build_test_request(&id),
-                    });
-                    pending = Some((id, std::time::Instant::now() + close_after));
-                }
-                continue;
-            }
-            Err(e) => {
-                shared.log.incoming_bytes(reader.buffered_bytes());
-                shared.log.event(&e.to_string());
+        let Received {
+            kind,
+            inbound,
+            sequence,
+        } = match reader.receive(&tx, || logged_on && !shared.logout_requested.get()) {
+            Ok(Some(received)) => received,
+            Ok(None) => continue,
+            Err(ReadEnd::Closed) => break,
+            Err(ReadEnd::Logout(reason)) => {
+                send_session_logout(&tx, &reason);
                 break;
             }
         };
-        if !from_queue {
-            shared.log.incoming(&msg.raw);
-            last_received = std::time::Instant::now();
-        }
-        if let Err(e) = validate_header(&msg, "FIX.4.2", &cfg.target_comp_id, &cfg.sender_comp_id) {
-            send_session_logout(&tx, &e);
-            break;
-        }
-        if first {
-            if !matches!(msg.msg_type(), Some("A" | "5")) {
-                send_session_logout(&tx, "expected Logon response");
-                break;
-            }
-            first = false;
-        }
-        let msg = match sequence.classify(msg) {
-            Ok(SequenceAction::Ready(m)) => m,
-            Ok(SequenceAction::Duplicate) => continue,
-            Ok(SequenceAction::Gap { request_from }) => {
-                if let Some(n) = request_from {
-                    let _ = tx.send(OutMsg::Message {
-                        msg_type: "2",
-                        fields: vec![(7, n.to_string()), (16, "0".into())],
-                    });
-                }
-                continue;
-            }
-            Err(e) => {
-                send_session_logout(&tx, &e);
-                break;
-            }
-        };
-        let decoded = match codec::decode(&msg) {
-            Ok(v) => v,
-            Err(e) => {
-                sequence.expected += 1;
-                send_session_reject(&tx, msg.seq(), msg.msg_type(), 5, &e);
-                continue;
-            }
-        };
-        if let Err(e) = sequence.advance(&msg) {
-            send_session_logout(&tx, &e);
-            break;
-        }
-        if msg.msg_type() == Some("0")
-            && pending
-                .as_ref()
-                .is_some_and(|(id, _)| msg.get(112) == Some(id))
-        {
-            pending = None;
-        }
-        match decoded {
+        match inbound {
             Inbound::Logon { heart_bt_int } => {
-                if shared.logged_in.get() || heart_bt_int != cfg.heart_bt_int {
+                if logged_on || heart_bt_int != cfg.heart_bt_int {
                     send_session_logout(&tx, "unexpected Logon or HeartBtInt");
                     break;
                 }
+                logged_on = true;
                 shared.logged_in.set();
             }
             Inbound::Logout => {
                 if !shared.logout_requested.get() {
-                    let _ = tx.send(OutMsg::Message {
-                        msg_type: "5",
-                        fields: vec![],
-                    });
+                    let _ = tx.send(OutMsg::message(msg_type::LOGOUT, vec![]));
                 }
                 shared.logged_out.set();
                 break;
-            }
-            Inbound::Heartbeat | Inbound::SequenceReset { .. } => {}
-            Inbound::TestRequest { test_req_id } => {
-                let _ = tx.send(OutMsg::Message {
-                    msg_type: "0",
-                    fields: codec::build_heartbeat(Some(&test_req_id)),
-                });
-            }
-            Inbound::ResendRequest => {
-                let (begin_seq, end_seq) = parse_resend_range(&msg).unwrap();
-                let _ = tx.send(OutMsg::GapFill { begin_seq, end_seq });
             }
             Inbound::SecurityDefinition {
                 symbol,
@@ -1883,8 +1822,8 @@ fn initiator_reader(
                 .event(&format!("quote status {status}: {reason}")),
             _ => send_business_reject(
                 &tx,
-                msg.seq(),
-                msg.msg_type().unwrap(),
+                Some(sequence),
+                &kind,
                 3,
                 "unsupported incoming message",
             ),
@@ -1916,9 +1855,8 @@ fn handle_execution_report(shared: &InitiatorShared, data: crate::fix::codec::Ex
             .orig_cl_ord_id
             .as_ref()
             .and_then(|s| s.parse::<i32>().ok());
-        let template = original.and_then(|n| orders.get(&n).cloned());
         if !orders.contains_key(&id) {
-            if let Some(mut old) = template {
+            if let Some(mut old) = original.and_then(|n| orders.get(&n).cloned()) {
                 old.id = id;
                 orders.insert(id, old);
             }
@@ -1992,6 +1930,7 @@ mod tests {
             target_comp_id: "T".into(),
             seq: 0,
             log: SessionLog::disabled(),
+            store: None,
             wire_ids: None,
         };
         writer_loop(state, rx, Duration::from_secs(30), tx.failure_flag());
@@ -2058,6 +1997,7 @@ mod tests {
                 target_comp_id: "T".into(),
                 seq: 0,
                 log: SessionLog::disabled(),
+                store: None,
                 wire_ids: None,
             },
             rx,
@@ -2065,44 +2005,44 @@ mod tests {
             tx.failure_flag(),
         );
         let mut reader = frame::FrameReader::new(BufReader::new(peer));
-        let logout = reader.read_message().unwrap().unwrap();
+        let logout = reader.read_buffered_message().unwrap().unwrap();
         assert_eq!(logout.msg_type(), Some("5"));
         assert_eq!(logout.seq(), Some(1));
-        assert!(reader.read_message().unwrap().is_none());
+        assert!(reader.read_buffered_message().unwrap().is_none());
     }
 
     #[test]
     fn gapfill_overlap_and_reset_mode_recover_without_replaying() {
         let mut state = SequenceState::new(5);
         assert!(matches!(
-            state.classify(sequence_message(7, "0", &[])).unwrap(),
+            state.classify(sequence_message(7, "0", &[]), 7).unwrap(),
             SequenceAction::Gap {
                 request_from: Some(5)
             }
         ));
         let overlap = sequence_message(3, "4", &[(43, "Y"), (123, "Y"), (36, "7")]);
         assert!(matches!(
-            state.classify(overlap.clone()).unwrap(),
+            state.classify(overlap.clone(), 3).unwrap(),
             SequenceAction::Ready(_)
         ));
-        state.advance(&overlap).unwrap();
+        state.advance(&overlap, 3).unwrap();
         assert_eq!(state.take_ready().unwrap().seq(), Some(7));
         assert!(matches!(
             state
-                .classify(sequence_message(3, "0", &[(43, "Y")]))
+                .classify(sequence_message(3, "0", &[(43, "Y")]), 3)
                 .unwrap(),
             SequenceAction::Duplicate
         ));
-        assert!(state.classify(sequence_message(3, "0", &[])).is_err());
+        assert!(state.classify(sequence_message(3, "0", &[]), 3).is_err());
         let reset = sequence_message(99, "4", &[(36, "10")]);
         assert!(matches!(
-            state.classify(reset.clone()).unwrap(),
+            state.classify(reset.clone(), 99).unwrap(),
             SequenceAction::Ready(_)
         ));
-        state.advance(&reset).unwrap();
+        state.advance(&reset, 99).unwrap();
         assert_eq!(state.expected, 10);
         assert!(state
-            .advance(&sequence_message(10, "4", &[(36, "9")]))
+            .advance(&sequence_message(10, "4", &[(36, "9")]), 10)
             .is_err());
     }
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{btree_map, hash_map, BTreeMap, HashMap};
 use std::fmt;
 use std::time::SystemTime;
 
@@ -42,9 +42,8 @@ pub struct RawTrade {
     pub when: SystemTime,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct PriceLevel {
-    price: Decimal,
     orders: BTreeMap<i64, Order>,
     index: HashMap<(String, OrderId), i64>,
     total: Decimal,
@@ -52,35 +51,32 @@ struct PriceLevel {
 }
 
 impl PriceLevel {
-    fn new(price: Decimal) -> Self {
-        Self {
+    fn snapshot(&self, price: Decimal) -> BookLevel {
+        BookLevel {
             price,
-            orders: BTreeMap::new(),
-            index: HashMap::new(),
-            total: Decimal::ZERO,
-            next: 0,
+            quantity: self.total,
         }
     }
+    #[cfg(test)]
     fn top(&self) -> &Order {
         self.orders.first_key_value().unwrap().1
     }
-    fn push_back(&mut self, order: Order) {
+    fn push_back(&mut self, order: Order) -> Result<(), TieredBookError> {
         let key = self.next;
-        self.next = self
-            .next
-            .checked_add(1)
-            .expect("price level priority exhausted");
-        self.insert_at(key, order);
+        let next = key.checked_add(1).expect("price level priority exhausted");
+        self.insert_at(key, order)?;
+        self.next = next;
+        Ok(())
     }
-    fn insert_at(&mut self, key: i64, order: Order) {
-        let identity = (order.session_id.clone(), order.id);
-        assert!(
-            !self.index.contains_key(&identity),
-            "duplicate order in price level"
-        );
+    fn insert_at(&mut self, key: i64, order: Order) -> Result<(), TieredBookError> {
+        let hash_map::Entry::Vacant(slot) = self.index.entry((order.session_id.clone(), order.id))
+        else {
+            return Err(TieredBookError::DuplicateOrder);
+        };
         self.total += order.remaining;
-        self.index.insert(identity, key);
+        slot.insert(key);
         self.orders.insert(key, order);
+        Ok(())
     }
     #[cfg(test)]
     fn push_front(&mut self, order: Order) {
@@ -89,11 +85,7 @@ impl PriceLevel {
             .first_key_value()
             .map(|(k, _)| *k - 1)
             .unwrap_or(-1);
-        self.insert_at(key, order);
-    }
-    fn locate_mut(&mut self, session: &str, id: OrderId) -> Option<&mut Order> {
-        let key = self.index.get(&(session.to_string(), id))?;
-        self.orders.get_mut(key)
+        self.insert_at(key, order).unwrap();
     }
     fn remove(&mut self, session: &str, id: OrderId) -> Result<Order, ()> {
         let key = self.index.remove(&(session.to_string(), id)).ok_or(())?;
@@ -101,12 +93,22 @@ impl PriceLevel {
         self.total -= order.remaining;
         Ok(order)
     }
-    fn update_fill(&mut self, order: &Order, quantity: Decimal) {
-        if order.remaining.is_zero() {
-            self.remove(&order.session_id, order.id).unwrap();
+    fn fill(&mut self, key: i64, quantity: Decimal, price: Decimal) -> Order {
+        let btree_map::Entry::Occupied(mut order) = self.orders.entry(key) else {
+            unreachable!("indexed order must exist");
+        };
+        let previous_remaining = order.get().remaining;
+        apply_fill(order.get_mut(), quantity, price);
+        if order.get().state == OrderState::Filled {
+            let filled = order.remove();
+            self.index
+                .remove(&(filled.session_id.clone(), filled.id))
+                .expect("filled order must be indexed");
+            self.total -= previous_remaining;
+            filled
         } else {
             self.total -= quantity;
-            *self.locate_mut(&order.session_id, order.id).unwrap() = order.clone();
+            order.get().clone()
         }
     }
 }
@@ -139,6 +141,7 @@ pub struct OrderBook {
     pub instrument_id: i64,
     bids: BTreeMap<Decimal, PriceLevel>,
     asks: BTreeMap<Decimal, PriceLevel>,
+    depth_changes: Option<Vec<(Side, Decimal)>>,
 }
 
 impl OrderBook {
@@ -147,113 +150,112 @@ impl OrderBook {
             instrument_id,
             bids: BTreeMap::new(),
             asks: BTreeMap::new(),
+            depth_changes: None,
         }
     }
 
-    /// insert an order (state set to Booked), run matching, and cancel any
-    /// unfilled remainder of a market order. Returns the trades plus the final
-    /// state of the incoming order (None if it cannot be determined, which
-    /// does not happen with current matching semantics). Mirrors orderBook.add.
+    pub(crate) fn with_depth_tracking(instrument_id: i64) -> Self {
+        Self {
+            depth_changes: Some(Vec::new()),
+            ..Self::new(instrument_id)
+        }
+    }
+
+    pub(crate) fn drain_depth_changes(
+        &mut self,
+    ) -> impl Iterator<Item = (Side, Decimal, Option<BookLevel>)> + '_ {
+        let (bids, asks) = (&self.bids, &self.asks);
+        if let Some(changes) = self.depth_changes.as_mut() {
+            // A batch may touch a level repeatedly. Publish its final value.
+            changes.sort_unstable_by_key(|&(side, price)| (side == Side::Buy, price));
+            changes.dedup();
+        }
+        self.depth_changes
+            .iter_mut()
+            .flat_map(|changes| changes.drain(..))
+            .map(move |(side, price)| {
+                let levels = match side {
+                    Side::Buy => bids,
+                    Side::Sell => asks,
+                };
+                let change = levels
+                    .get_key_value(&price)
+                    .map(|(&key, level)| level.snapshot(key));
+                (side, price, change)
+            })
+    }
+
+    pub(crate) fn top_level(&self, side: Side) -> Option<BookLevel> {
+        let (&price, level) = match side {
+            Side::Buy => self.bids.last_key_value(),
+            Side::Sell => self.asks.first_key_value(),
+        }?;
+        Some(level.snapshot(price))
+    }
+
+    /// Match an incoming order and rest the limit remainder or cancel the
+    /// market remainder. Returns trades and the final incoming order state.
     pub fn add(&mut self, mut order: Order) -> (Vec<RawTrade>, Option<Order>) {
         order.state = OrderState::Booked;
-        self.insert(&order);
-        let trades = self.match_trades();
-
-        let mut final_state = None;
-        match self.locate_mut(
-            &order.session_id,
-            order.id,
-            order.side,
-            order.effective_price(),
-        ) {
-            Some(resting) => {
-                // a market order never rests: cancel any unfilled remainder
-                if order.order_type == OrderType::Market && resting.remaining > Decimal::ZERO {
-                    resting.state = OrderState::Cancelled;
-                }
-                if resting.state == OrderState::Cancelled {
-                    let removed = self
-                        .remove(
-                            &order.session_id,
-                            order.id,
-                            order.side,
-                            order.effective_price(),
-                        )
-                        .expect("order was just located in the book");
-                    final_state = Some(removed);
-                } else {
-                    final_state = Some(resting.clone());
-                }
-            }
-            None => {
-                // fully consumed by matching: recover the post-fill snapshot
-                for t in &trades {
-                    if t.buyer.session_id == order.session_id && t.buyer.id == order.id {
-                        final_state = Some(t.buyer.clone());
-                    }
-                    if t.seller.session_id == order.session_id && t.seller.id == order.id {
-                        final_state = Some(t.seller.clone());
-                    }
-                }
+        let (same_side, opposite) = match order.side {
+            Side::Buy => (&mut self.bids, &mut self.asks),
+            Side::Sell => (&mut self.asks, &mut self.bids),
+        };
+        let price = order.effective_price();
+        let trades = Self::match_order(&mut order, opposite, price, &mut self.depth_changes);
+        if order.state != OrderState::Filled {
+            if order.order_type == OrderType::Market && order.remaining > Decimal::ZERO {
+                order.state = OrderState::Cancelled;
+            } else {
+                same_side
+                    .entry(price)
+                    .or_default()
+                    .push_back(order.clone())
+                    .expect("duplicate order in price level");
+                record_depth_change(&mut self.depth_changes, order.side, price);
             }
         }
-        (trades, final_state)
+        (trades, Some(order))
     }
 
-    fn insert(&mut self, order: &Order) {
-        let price = order.effective_price();
-        let levels = match order.side {
-            Side::Buy => &mut self.bids,
-            Side::Sell => &mut self.asks,
-        };
-        levels
-            .entry(price)
-            .or_insert_with(|| PriceLevel::new(price))
-            .push_back(order.clone());
-    }
-
-    /// continuous matching: while best bid crosses best ask, trade at the
-    /// resting (earlier arrival) order's price. All trades in one batch share
-    /// a trade_id assigned by the engine. Mirrors matchTrades.
-    fn match_trades(&mut self) -> Vec<RawTrade> {
+    /// The real book starts uncrossed, so every new trade involves the
+    /// incoming order and the best resting order on the opposite side.
+    fn match_order(
+        incoming: &mut Order,
+        opposite: &mut BTreeMap<Decimal, PriceLevel>,
+        limit: Decimal,
+        depth_changes: &mut Option<Vec<(Side, Decimal)>>,
+    ) -> Vec<RawTrade> {
         let mut trades = Vec::new();
-        let when = SystemTime::now();
-        loop {
-            // snapshot the two tops
-            let (bid, ask) = {
-                let (Some(b), Some(a)) = (self.bids.last_key_value(), self.asks.first_key_value())
-                else {
-                    break;
-                };
-                (b.1.top().clone(), a.1.top().clone())
+        let mut when = None;
+        while let Some(mut best) = match incoming.side {
+            Side::Buy => opposite.first_entry().filter(|level| *level.key() <= limit),
+            Side::Sell => opposite.last_entry().filter(|level| *level.key() >= limit),
+        } {
+            let depth_price = *best.key();
+            let level = best.get_mut();
+            let (&key, resting) = level.orders.first_key_value().unwrap();
+            let (bid, ask) = match incoming.side {
+                Side::Buy => (&*incoming, resting),
+                Side::Sell => (resting, &*incoming),
             };
-
-            if bid.effective_price() < ask.effective_price() {
-                break;
-            }
-
-            // trade at the resting (earlier arrival) order's price
             let price = if bid.arrival < ask.arrival {
                 bid.price
             } else {
                 ask.price
             };
             let quantity = min_decimal(bid.remaining, ask.remaining);
-
-            let mut buyer = bid.clone();
-            let mut seller = ask.clone();
-            apply_fill(&mut buyer, quantity, price);
-            apply_fill(&mut seller, quantity, price);
-
-            for (levels, order) in [(&mut self.bids, &buyer), (&mut self.asks, &seller)] {
-                let key = order.effective_price();
-                let level = levels.get_mut(&key).unwrap();
-                level.update_fill(order, quantity);
-                if level.orders.is_empty() {
-                    levels.remove(&key);
-                }
+            let when = *when.get_or_insert_with(SystemTime::now);
+            apply_fill(incoming, quantity, price);
+            let resting = level.fill(key, quantity, price);
+            record_depth_change(depth_changes, resting.side, depth_price);
+            if level.orders.is_empty() {
+                best.remove();
             }
-
+            let (buyer, seller) = match incoming.side {
+                Side::Buy => (incoming.clone(), resting),
+                Side::Sell => (resting, incoming.clone()),
+            };
             trades.push(RawTrade {
                 buyer,
                 seller,
@@ -262,6 +264,9 @@ impl OrderBook {
                 trade_id: 0,
                 when,
             });
+            if incoming.state == OrderState::Filled {
+                break;
+            }
         }
         trades
     }
@@ -285,29 +290,16 @@ impl OrderBook {
         } else {
             OrderState::PartialFill
         };
-        let price = order.price;
-        let levels = match order.side {
-            Side::Buy => &mut self.bids,
-            Side::Sell => &mut self.asks,
-        };
-        let level = levels.entry(price).or_insert_with(|| PriceLevel::new(price));
-        if level
-            .index
-            .contains_key(&(order.session_id.clone(), order.id))
-        {
-            return Err(TieredBookError::DuplicateOrder);
-        }
-        level.push_back(order.clone());
+        self.levels(order.side)
+            .entry(order.price)
+            .or_default()
+            .push_back(order.clone())?;
+        record_depth_change(&mut self.depth_changes, order.side, order.price);
         Ok(order)
     }
 
     /// Tiered mode: apply one fixed fill to an order resting at `key_price`.
-    /// Mirrors match_trades' use of apply_fill + PriceLevel::update_fill so
-    /// `level.total` and the level index stay exact, and drops the outer
-    /// price level when its last order fills. The caller must pass the
-    /// post-fill expectation via `qty`/`fill_price`; the level copy is never
-    /// pre-mutated (update_fill's full-fill branch debits the stored
-    /// remaining). (docs/tiered-fill-plan.md §3.2)
+    /// Shares the same fill accounting with real matching.
     pub(crate) fn execute(
         &mut self,
         session: &str,
@@ -322,17 +314,15 @@ impl OrderBook {
                 "fill quantity {qty} and price {fill_price} must be positive"
             )));
         }
-        let levels = match side {
-            Side::Buy => &mut self.bids,
-            Side::Sell => &mut self.asks,
+        let btree_map::Entry::Occupied(mut entry) = self.levels(side).entry(key_price) else {
+            return Err(TieredBookError::OrderNotFound);
         };
-        let level = levels
-            .get_mut(&key_price)
+        let level = entry.get_mut();
+        let key = *level
+            .index
+            .get(&(session.to_string(), id))
             .ok_or(TieredBookError::OrderNotFound)?;
-        let mut order = level
-            .locate_mut(session, id)
-            .map(|resting| resting.clone())
-            .ok_or(TieredBookError::OrderNotFound)?;
+        let order = &level.orders[&key];
         if !order.state.is_active() {
             return Err(TieredBookError::InvalidExecution(format!(
                 "order {id} is not active ({:?})",
@@ -345,27 +335,19 @@ impl OrderBook {
                 order.remaining
             )));
         }
-        apply_fill(&mut order, qty, fill_price);
-        level.update_fill(&order, qty);
-        let level_empty = level.orders.is_empty();
-        if level_empty {
-            levels.remove(&key_price);
+        let order = level.fill(key, qty, fill_price);
+        if level.orders.is_empty() {
+            entry.remove();
         }
+        record_depth_change(&mut self.depth_changes, side, key_price);
         Ok(order)
     }
 
-    fn locate_mut(
-        &mut self,
-        session: &str,
-        id: OrderId,
-        side: Side,
-        price: Decimal,
-    ) -> Option<&mut Order> {
-        let levels = match side {
+    fn levels(&mut self, side: Side) -> &mut BTreeMap<Decimal, PriceLevel> {
+        match side {
             Side::Buy => &mut self.bids,
             Side::Sell => &mut self.asks,
-        };
-        levels.get_mut(&price)?.locate_mut(session, id)
+        }
     }
 
     /// remove an order from the book; an active order becomes Cancelled.
@@ -377,19 +359,18 @@ impl OrderBook {
         side: Side,
         price: Decimal,
     ) -> Result<Order, ()> {
-        let levels = match side {
-            Side::Buy => &mut self.bids,
-            Side::Sell => &mut self.asks,
+        let btree_map::Entry::Occupied(mut entry) = self.levels(side).entry(price) else {
+            return Err(());
         };
-        let level = levels.get_mut(&price).ok_or(())?;
-        let removed = level.remove(session_id, id)?;
+        let level = entry.get_mut();
+        let mut removed = level.remove(session_id, id)?;
         if level.orders.is_empty() {
-            levels.remove(&price);
+            entry.remove();
         }
-        let mut removed = removed;
         if removed.state.is_active() {
             removed.state = OrderState::Cancelled;
         }
+        record_depth_change(&mut self.depth_changes, side, price);
         Ok(removed)
     }
 
@@ -398,19 +379,25 @@ impl OrderBook {
         Book {
             instrument_id: self.instrument_id,
             sequence: 0,
-            bids: build_levels(self.bids.values().rev()),
-            asks: build_levels(self.asks.values()),
+            bids: build_levels(self.bids.iter().rev()),
+            asks: build_levels(self.asks.iter()),
         }
     }
 }
 
-fn build_levels<'a>(levels: impl Iterator<Item = &'a PriceLevel>) -> Vec<BookLevel> {
+fn build_levels<'a>(levels: impl Iterator<Item = (&'a Decimal, &'a PriceLevel)>) -> Vec<BookLevel> {
     levels
-        .map(|level| BookLevel {
-            price: level.price,
-            quantity: level.total,
-        })
+        .map(|(&price, level)| level.snapshot(price))
         .collect()
+}
+
+fn record_depth_change(changes: &mut Option<Vec<(Side, Decimal)>>, side: Side, price: Decimal) {
+    let Some(changes) = changes else {
+        return;
+    };
+    if changes.last() != Some(&(side, price)) {
+        changes.push((side, price));
+    }
 }
 
 /// Update the execution accounting carried by an order snapshot.  The engine
@@ -462,7 +449,8 @@ mod tests {
 
     #[test]
     fn aggregate_and_index_stay_consistent_through_mixed_operations() {
-        let mut book = OrderBook::new(1);
+        let mut book = OrderBook::with_depth_tracking(1);
+        let (mut bids, mut asks) = (BTreeMap::new(), BTreeMap::new());
         for id in 1..=1000 {
             let side = if id % 3 == 0 { Side::Sell } else { Side::Buy };
             book.add(Order::limit(
@@ -488,18 +476,33 @@ mod tests {
                     Decimal::from(95 + previous % 11),
                 );
             }
-            for level in book.bids.values().chain(book.asks.values()) {
-                assert_eq!(
-                    level.total,
-                    level.orders.values().map(|o| o.remaining).sum::<Decimal>()
-                );
-                assert_eq!(level.index.len(), level.orders.len());
-                assert!(!level.orders.is_empty());
-                for (key, order) in &level.orders {
+            for (side, price, change) in book.drain_depth_changes() {
+                let levels = match side {
+                    Side::Buy => &mut bids,
+                    Side::Sell => &mut asks,
+                };
+                if let Some(level) = change {
+                    levels.insert(price, level.quantity);
+                } else {
+                    levels.remove(&price);
+                }
+            }
+            for (published, actual) in [(&bids, &book.bids), (&asks, &book.asks)] {
+                assert_eq!(published.len(), actual.len());
+                for (price, level) in actual {
+                    assert_eq!(published.get(price), Some(&level.total));
                     assert_eq!(
-                        level.index.get(&(order.session_id.clone(), order.id)),
-                        Some(key)
+                        level.total,
+                        level.orders.values().map(|o| o.remaining).sum::<Decimal>()
                     );
+                    assert_eq!(level.index.len(), level.orders.len());
+                    assert!(!level.orders.is_empty());
+                    for (key, order) in &level.orders {
+                        assert_eq!(
+                            level.index.get(&(order.session_id.clone(), order.id)),
+                            Some(key)
+                        );
+                    }
                 }
             }
         }
@@ -510,15 +513,15 @@ mod tests {
     #[test]
     fn test_order_list_push_back() {
         let inst = Instrument::new(1, "AAPL");
-        let mut level = PriceLevel::new("100".parse().unwrap());
+        let mut level = PriceLevel::default();
         let o1 = limit("c1", 1, &inst, Side::Buy, "100", "10", 1);
         let o2 = limit("c1", 2, &inst, Side::Buy, "100", "20", 2);
 
-        level.push_back(o1.clone());
+        level.push_back(o1.clone()).unwrap();
         assert_eq!(level.orders.len(), 1);
         assert_eq!(level.top().id, o1.id);
 
-        level.push_back(o2.clone());
+        level.push_back(o2.clone()).unwrap();
         assert_eq!(level.orders.len(), 2);
         assert_eq!(level.top().id, o1.id); // o2 is at the back
     }
@@ -526,11 +529,11 @@ mod tests {
     #[test]
     fn test_order_list_push_front() {
         let inst = Instrument::new(1, "AAPL");
-        let mut level = PriceLevel::new("100".parse().unwrap());
+        let mut level = PriceLevel::default();
         let o1 = limit("c1", 1, &inst, Side::Buy, "100", "10", 1);
         let o2 = limit("c1", 2, &inst, Side::Buy, "100", "20", 2);
 
-        level.push_back(o1.clone());
+        level.push_back(o1.clone()).unwrap();
         level.push_front(o2.clone()); // goes to the front
 
         assert_eq!(level.orders.len(), 2);
@@ -540,7 +543,7 @@ mod tests {
     #[test]
     fn test_order_list_remove() {
         let inst = Instrument::new(1, "AAPL");
-        let mut level = PriceLevel::new("100".parse().unwrap());
+        let mut level = PriceLevel::default();
         let o1 = limit("c1", 1, &inst, Side::Buy, "100", "10", 1);
         let o2 = limit("c1", 2, &inst, Side::Buy, "100", "20", 2);
         let o3 = limit("c1", 3, &inst, Side::Buy, "100", "30", 3);
@@ -548,9 +551,9 @@ mod tests {
         // removing from empty
         assert!(level.remove("c1", 1).is_err());
 
-        level.push_back(o1.clone());
-        level.push_back(o2.clone());
-        level.push_back(o3.clone());
+        level.push_back(o1.clone()).unwrap();
+        level.push_back(o2.clone()).unwrap();
+        level.push_back(o3.clone()).unwrap();
 
         // remove middle
         assert!(level.remove("c1", 2).is_ok());

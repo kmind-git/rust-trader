@@ -2,10 +2,8 @@ use std::io::BufRead;
 
 use rust_trader::core::instrument::Instrument;
 use rust_trader::core::order::Side;
-use rust_trader::fix::config::{ConfigError, FixConfig, SessionSettings};
-use rust_trader::fix::log::LogConfig;
-use rust_trader::fix::session::{Callback, FillView, Initiator, InitiatorConfig, OrderView};
-use rust_trader::runtime::{self, RuntimeSettings};
+use rust_trader::fix::session::{Callback, FillView, OrderView};
+use rust_trader::runtime::{self, fatal as die, RuntimeSettings};
 
 struct PrintCallback;
 
@@ -54,16 +52,13 @@ fn main() {
         .unwrap_or_else(|e| die(&format!("unable to locate installation: {e}")));
     let runtime_settings = RuntimeSettings::load(&root)
         .unwrap_or_else(|e| die(&format!("invalid runtime settings: {e}")));
-    let mut fix_path = root
-        .join("configs/qf_connector_settings")
-        .to_string_lossy()
-        .into_owned();
+    let mut fix_path = None;
     let mut sender_comp_id = "CLIENT".to_string();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-fix" => match args.next() {
-                Some(value) if !value.is_empty() => fix_path = value,
+                Some(value) if !value.is_empty() => fix_path = Some(value),
                 _ => die("-fix requires a settings file path"),
             },
             "-id" => match args.next() {
@@ -78,60 +73,14 @@ fn main() {
         }
     }
 
-    runtime_settings
-        .init_logging("client")
-        .unwrap_or_else(|e| die(&format!("unable to initialize application log: {e}")));
-    let config = match FixConfig::load_file(&fix_path) {
-        Ok(config) => config,
-        Err(e) => die(&format!("unable to load fix settings {fix_path}: {e}")),
-    };
-    let settings = match config.initiator(Some(&sender_comp_id)) {
-        Ok(settings) => settings,
-        Err(e) => die_config(e),
-    };
-    if let Err(e) = FixConfig::validate_supported_runtime(&settings) {
-        die_config(e);
-    }
-    let sender_comp_id = required(&settings, "SenderCompID");
-    let target_comp_id = required(&settings, "TargetCompID");
-    let host = required(&settings, "SocketConnectHost");
-    let port = match settings.required_u16("initiator [SESSION]", "SocketConnectPort") {
-        Ok(port) => port,
-        Err(e) => die_config(e),
-    };
-    let heart_bt_int = match settings.required_u32("initiator [SESSION]", "HeartBtInt") {
-        Ok(value) => value,
-        Err(e) => die_config(e),
-    };
-    let mut log = match LogConfig::from_settings(&settings, "logs/client") {
-        Ok(log) => log,
-        Err(e) => die_config(e),
-    };
-    log.dir = runtime::resolve(&root, &log.dir)
-        .to_string_lossy()
-        .into_owned();
-    if log.enabled {
-        rust_trader::fix::log::SessionLog::new(
-            &log.dir,
-            "FIX.4.2",
+    let mut initiator = runtime_settings
+        .connect_initiator(
+            "client",
+            fix_path.as_deref(),
             &sender_comp_id,
-            &target_comp_id,
+            Box::new(PrintCallback),
         )
-        .unwrap_or_else(|e| die(&format!("unable to initialize FIX log: {e}")));
-    }
-    let initiator_cfg = InitiatorConfig {
-        sender_comp_id,
-        target_comp_id,
-        host,
-        port,
-        heart_bt_int,
-        log,
-    };
-
-    let mut initiator = match Initiator::connect(initiator_cfg, Box::new(PrintCallback)) {
-        Ok(initiator) => initiator,
-        Err(error) => die(&format!("unable to connect to exchange: {error}")),
-    };
+        .unwrap_or_else(|e| die(&e));
     println!("commands: buy|sell SYMBOL QTY [PRICE] | modify ID PRICE QTY | cancel ID | quit");
     let stdin = std::io::stdin();
     loop {
@@ -142,7 +91,7 @@ fn main() {
         if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
             break;
         }
-        let parts: Vec<&str> = line.split_whitespace().collect();
+        let parts = runtime::command_fields(&line);
         match parts.first().copied() {
             None => continue,
             Some("quit") => break,
@@ -207,25 +156,4 @@ fn main() {
     // give the reader thread a moment to deliver reports already in flight
     std::thread::sleep(std::time::Duration::from_millis(300));
     println!("we are logged out!");
-}
-
-fn required(settings: &SessionSettings, key: &str) -> String {
-    settings
-        .get(key)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            die_config(ConfigError::Missing {
-                section: "initiator [SESSION]".to_string(),
-                key: key.to_string(),
-            })
-        })
-}
-
-fn die_config(error: ConfigError) -> ! {
-    die(&error.to_string())
-}
-
-fn die(message: &str) -> ! {
-    runtime::fatal(message)
 }

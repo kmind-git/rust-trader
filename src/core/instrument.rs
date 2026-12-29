@@ -68,35 +68,36 @@ impl InstrumentMap {
             if s.is_empty() || s.starts_with("//") || s.starts_with('#') {
                 continue;
             }
-            let parts: Vec<&str> = s.split_whitespace().collect();
             let invalid = |message: &str| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("instruments line {}: {message}", index + 1),
                 )
             };
-            if parts.len() != 2 {
-                return Err(invalid("expected exactly INSTRUMENT_ID SYMBOL"));
-            }
-            let id = parts[0]
+            let (id, symbol) = s
+                .split_once(char::is_whitespace)
+                .ok_or_else(|| invalid("expected INSTRUMENT_ID SYMBOL"))?;
+            let symbol = symbol.trim_start();
+            let id = id
                 .parse::<i64>()
                 .map_err(|_| invalid("ID must be a positive integer"))?;
             if id <= 0 || id == i64::MAX {
                 return Err(invalid("ID must be between 1 and 9223372036854775806"));
             }
-            if !parts[1].bytes().all(|b| b.is_ascii_graphic() && b != b'=') {
-                return Err(invalid(
-                    "SYMBOL must be printable ASCII without '=' or whitespace",
-                ));
+            if !symbol
+                .bytes()
+                .all(|b| (b' '..=b'~').contains(&b) && b != b'=')
+            {
+                return Err(invalid("SYMBOL must be printable ASCII without '='"));
             }
             if loaded.get_by_id(id).is_some() {
                 return Err(invalid("duplicate INSTRUMENT_ID"));
             }
-            if loaded.get_by_symbol(parts[1]).is_some() {
+            if loaded.get_by_symbol(symbol).is_some() {
                 return Err(invalid("duplicate SYMBOL"));
             }
             loaded.next_id = loaded.next_id.max(id);
-            loaded.put(Instrument::new(id, parts[1]));
+            loaded.put(Instrument::new(id, symbol));
         }
         if loaded.by_id.is_empty() {
             return Err(std::io::Error::new(
@@ -148,7 +149,8 @@ mod tests {
             "bad IBM\n",
             "0 IBM\n",
             "-1 IBM\n",
-            "1 IBM extra\n",
+            "1 IBM\textra\n",
+            "1   \n",
             "1 IBM\n1 AAPL\n",
             "1 IBM\n2 IBM\n",
             "1 I=BM\n",

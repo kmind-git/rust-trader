@@ -6,6 +6,8 @@ use rust_decimal::Decimal;
 use crate::core::exchange::{ExecType, Report};
 use crate::core::order::{OrderState, OrderType, Side};
 
+use super::frame::{utc_timestamp as transact_time, FixMessage};
+
 pub mod msg_type {
     pub const HEARTBEAT: &str = "0";
     pub const TEST_REQUEST: &str = "1";
@@ -85,10 +87,12 @@ pub fn fix_decimal(d: Decimal) -> String {
 
 pub fn parse_decimal(s: &str) -> Result<Decimal, String> {
     let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty()
-        || !digits.bytes().any(|c| c.is_ascii_digit())
-        || digits.bytes().filter(|c| *c == b'.').count() > 1
-        || !digits.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+    let (integer, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if (integer.is_empty() && fraction.is_empty())
+        || !integer
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|c| c.is_ascii_digit())
     {
         return Err(format!("invalid FIX decimal {s:?}"));
     }
@@ -134,8 +138,11 @@ pub fn ord_status_from_fix(s: &str) -> Result<OrderState, String> {
     }
 }
 
-fn transact_time() -> String {
-    chrono::Utc::now().format("%Y%m%d-%H:%M:%S%.3f").to_string()
+fn order_type_to_fix(order_type: OrderType) -> &'static str {
+    match order_type {
+        OrderType::Market => "1",
+        OrderType::Limit => "2",
+    }
 }
 
 fn message_identifier(prefix: &str) -> String {
@@ -161,10 +168,7 @@ pub fn build_logout() -> Vec<(u32, String)> {
 }
 
 pub fn build_heartbeat(test_req_id: Option<&str>) -> Vec<(u32, String)> {
-    match test_req_id {
-        Some(id) => vec![(tags::TEST_REQ_ID, id.to_string())],
-        None => vec![],
-    }
+    test_req_id.map(build_test_request).unwrap_or_default()
 }
 
 pub fn build_test_request(req_id: &str) -> Vec<(u32, String)> {
@@ -179,21 +183,17 @@ pub fn build_new_order_single(
     price: Decimal,
     quantity: Decimal,
 ) -> Vec<(u32, String)> {
-    let mut fields = vec![
+    // Reserve room for Price and for OrigClOrdID when reused by replace.
+    let mut fields = Vec::with_capacity(9);
+    fields.extend([
         (tags::CL_ORD_ID, cl_ord_id.0),
         (tags::HANDL_INST, "1".to_string()), // required in FIX 4.2
         (tags::SYMBOL, symbol.to_string()),
         (tags::SIDE, side_to_fix(side).to_string()),
         (tags::TRANSACT_TIME, transact_time()),
-        (
-            tags::ORD_TYPE,
-            match order_type {
-                OrderType::Limit => "2".to_string(),
-                OrderType::Market => "1".to_string(),
-            },
-        ),
+        (tags::ORD_TYPE, order_type_to_fix(order_type).into()),
         (tags::ORDER_QTY, fix_decimal(quantity)),
-    ];
+    ]);
     if order_type == OrderType::Limit {
         fields.push((tags::PRICE, fix_decimal(price)));
     }
@@ -229,17 +229,16 @@ pub fn build_cancel_replace(
     price: Decimal,
     quantity: Decimal,
 ) -> Vec<(u32, String)> {
-    vec![
-        (tags::ORIG_CL_ORD_ID, orig_cl_ord_id.to_string()),
-        (tags::CL_ORD_ID, cl_ord_id.to_string()),
-        (tags::HANDL_INST, "1".to_string()), // required in FIX 4.2
-        (tags::SYMBOL, symbol.to_string()),
-        (tags::SIDE, side_to_fix(side).to_string()),
-        (tags::TRANSACT_TIME, transact_time()),
-        (tags::ORD_TYPE, "2".to_string()),
-        (tags::ORDER_QTY, fix_decimal(quantity)),
-        (tags::PRICE, fix_decimal(price)),
-    ]
+    let mut fields = build_new_order_single(
+        OrderIdForWire(cl_ord_id.into()),
+        symbol,
+        side,
+        OrderType::Limit,
+        price,
+        quantity,
+    );
+    fields.insert(0, (tags::ORIG_CL_ORD_ID, orig_cl_ord_id.into()));
+    fields
 }
 
 pub fn build_mass_quote(
@@ -321,7 +320,8 @@ pub fn build_execution_report(report: &Report) -> Vec<(u32, String)> {
     } else {
         ord_status_to_fix(order.state)
     };
-    let mut fields = vec![
+    let mut fields = Vec::with_capacity(18);
+    fields.extend([
         (37, order.exchange_id.clone()),
         (17, exec_id.clone()),
         (20, "0".into()),
@@ -330,15 +330,7 @@ pub fn build_execution_report(report: &Report) -> Vec<(u32, String)> {
         (55, symbol.clone()),
         (54, side_to_fix(order.side).into()),
         (38, fix_decimal(order.quantity)),
-        (
-            40,
-            if order.order_type == OrderType::Market {
-                "1"
-            } else {
-                "2"
-            }
-            .into(),
-        ),
+        (40, order_type_to_fix(order.order_type).into()),
         (
             151,
             fix_decimal(if order.state.is_active() {
@@ -350,7 +342,7 @@ pub fn build_execution_report(report: &Report) -> Vec<(u32, String)> {
         (14, fix_decimal(order.cum_quantity)),
         (6, fix_decimal(order.avg_price)),
         (60, transact_time()),
-    ];
+    ]);
     if cl_ord_id != 0 {
         fields.push((11, cl_ord_id.to_string()));
     }
@@ -499,59 +491,87 @@ fn validate_timestamp(value: &str) -> Result<(), String> {
 // Scalar membership/order follows the bundled QuickFIX FIX42.xml fixture.
 // This metadata identifies field boundaries and scope; it does not implement
 // account, routing, settlement or other semantics for ignored optional fields.
-fn scalar_fields(kind: &str) -> &'static [u32] {
-    match kind {
-        "A" => &[98, 108, 141, 383],
-        "0" | "1" => &[112],
-        "2" => &[7, 16],
-        "3" => &[45, 371, 372, 373, 58],
-        "4" => &[123, 36],
-        "5" => &[58],
-        "D" => &[
-            11, 109, 76, 1, 63, 64, 21, 18, 110, 111, 100, 81, 55, 65, 48, 22, 167, 200, 205, 201,
-            202, 206, 231, 223, 207, 106, 107, 140, 54, 114, 60, 38, 152, 40, 44, 99, 15, 376, 377,
-            23, 117, 59, 168, 432, 126, 427, 12, 13, 47, 121, 120, 58, 193, 192, 77, 203, 204, 210,
-            211, 388, 389, 439, 440,
-        ],
-        "F" => &[
-            41, 37, 11, 66, 1, 109, 76, 55, 65, 48, 22, 167, 200, 205, 201, 202, 206, 231, 223,
-            207, 106, 107, 54, 60, 38, 152, 376, 377, 58,
-        ],
-        "G" => &[
-            37, 109, 76, 41, 11, 66, 1, 63, 64, 21, 18, 110, 111, 100, 55, 65, 48, 22, 167, 200,
-            205, 201, 202, 206, 231, 223, 207, 106, 107, 54, 60, 38, 152, 40, 44, 99, 211, 388,
-            389, 376, 377, 15, 59, 168, 432, 126, 427, 12, 13, 47, 121, 120, 58, 193, 192, 77, 203,
-            204, 210, 114, 439, 440,
-        ],
-        "8" => &[
-            37, 198, 11, 41, 109, 76, 66, 17, 20, 19, 150, 39, 103, 378, 1, 63, 64, 55, 65, 48, 22,
-            167, 200, 205, 201, 202, 206, 231, 223, 207, 106, 107, 54, 38, 152, 40, 44, 99, 211,
-            388, 389, 15, 376, 377, 59, 168, 432, 126, 18, 47, 32, 31, 194, 195, 30, 336, 29, 151,
-            14, 6, 424, 425, 426, 427, 75, 60, 113, 12, 13, 381, 119, 120, 155, 156, 21, 110, 111,
-            77, 210, 58, 193, 192, 439, 440, 442,
-        ],
-        "9" => &[37, 198, 11, 41, 39, 109, 76, 66, 1, 60, 434, 102, 58],
-        "i" => &[131, 117, 301, 293, 294],
-        "b" => &[131, 117, 297, 300, 301, 336, 58],
-        "d" => &[
-            320, 322, 323, 393, 55, 65, 48, 22, 167, 200, 205, 201, 202, 206, 231, 223, 207, 106,
-            107, 15, 336, 58,
-        ],
-        "j" => &[45, 372, 379, 380, 58],
-        _ => &[],
+const TAG_LIMIT: usize = 443; // 442 is the largest recognized scalar tag.
+type FieldPositions = [u8; TAG_LIMIT];
+
+const fn positions(tags: &[u32]) -> FieldPositions {
+    let mut table = [0; TAG_LIMIT];
+    let mut i = 0;
+    while i < tags.len() {
+        table[tags[i] as usize] = (i + 1) as u8;
+        i += 1;
     }
+    table
 }
 
-const HEADER_FIELDS: &[u32] = &[
+fn message_profile(kind: &str) -> Option<(&'static FieldPositions, &'static [u32])> {
+    Some(match kind {
+        "A" => (&const { positions(&[98, 108, 141, 383]) }, &[98, 108]),
+        "0" => (&const { positions(&[112]) }, &[]),
+        "1" => (&const { positions(&[112]) }, &[112]),
+        "2" => (&const { positions(&[7, 16]) }, &[7, 16]),
+        "3" => (&const { positions(&[45, 371, 372, 373, 58]) }, &[45]),
+        "4" => (&const { positions(&[123, 36]) }, &[36]),
+        "5" => (&const { positions(&[58]) }, &[]),
+        "D" => (&NEW_ORDER_FIELDS, &[11, 21, 55, 54, 60, 40, 38]),
+        "F" => (&CANCEL_FIELDS, &[11, 41, 55, 54, 60]),
+        "G" => (&REPLACE_FIELDS, &[11, 41, 21, 55, 54, 60, 40, 38]),
+        "8" => (
+            &EXECUTION_FIELDS,
+            &[37, 17, 20, 150, 39, 55, 54, 151, 14, 6],
+        ),
+        "9" => (&CANCEL_REJECT_FIELDS, &[37, 11, 41, 39, 434]),
+        "i" => (&MASS_QUOTE_FIELDS, &[117, 296, 302, 311, 304, 295, 299, 55]),
+        "b" => (
+            &const { positions(&[131, 117, 297, 300, 301, 336, 58]) },
+            &[297],
+        ),
+        "d" => (&SECURITY_DEFINITION_FIELDS, &[320, 322, 323, 393]),
+        "j" => (&const { positions(&[45, 372, 379, 380, 58]) }, &[372, 380]),
+        _ => return None,
+    })
+}
+
+static NEW_ORDER_FIELDS: FieldPositions = positions(&[
+    11, 109, 76, 1, 63, 64, 21, 18, 110, 111, 100, 81, 55, 65, 48, 22, 167, 200, 205, 201, 202,
+    206, 231, 223, 207, 106, 107, 140, 54, 114, 60, 38, 152, 40, 44, 99, 15, 376, 377, 23, 117, 59,
+    168, 432, 126, 427, 12, 13, 47, 121, 120, 58, 193, 192, 77, 203, 204, 210, 211, 388, 389, 439,
+    440,
+]);
+static CANCEL_FIELDS: FieldPositions = positions(&[
+    41, 37, 11, 66, 1, 109, 76, 55, 65, 48, 22, 167, 200, 205, 201, 202, 206, 231, 223, 207, 106,
+    107, 54, 60, 38, 152, 376, 377, 58,
+]);
+static REPLACE_FIELDS: FieldPositions = positions(&[
+    37, 109, 76, 41, 11, 66, 1, 63, 64, 21, 18, 110, 111, 100, 55, 65, 48, 22, 167, 200, 205, 201,
+    202, 206, 231, 223, 207, 106, 107, 54, 60, 38, 152, 40, 44, 99, 211, 388, 389, 376, 377, 15,
+    59, 168, 432, 126, 427, 12, 13, 47, 121, 120, 58, 193, 192, 77, 203, 204, 210, 114, 439, 440,
+]);
+static EXECUTION_FIELDS: FieldPositions = positions(&[
+    37, 198, 11, 41, 109, 76, 66, 17, 20, 19, 150, 39, 103, 378, 1, 63, 64, 55, 65, 48, 22, 167,
+    200, 205, 201, 202, 206, 231, 223, 207, 106, 107, 54, 38, 152, 40, 44, 99, 211, 388, 389, 15,
+    376, 377, 59, 168, 432, 126, 18, 47, 32, 31, 194, 195, 30, 336, 29, 151, 14, 6, 424, 425, 426,
+    427, 75, 60, 113, 12, 13, 381, 119, 120, 155, 156, 21, 110, 111, 77, 210, 58, 193, 192, 439,
+    440, 442,
+]);
+static CANCEL_REJECT_FIELDS: FieldPositions =
+    positions(&[37, 198, 11, 41, 39, 109, 76, 66, 1, 60, 434, 102, 58]);
+static MASS_QUOTE_FIELDS: FieldPositions = positions(&[131, 117, 301, 293, 294]);
+static SECURITY_DEFINITION_FIELDS: FieldPositions = positions(&[
+    320, 322, 323, 393, 55, 65, 48, 22, 167, 200, 205, 201, 202, 206, 231, 223, 207, 106, 107, 15,
+    336, 58,
+]);
+
+static HEADER_FIELDS: FieldPositions = positions(&[
     35, 49, 56, 115, 128, 34, 50, 142, 57, 143, 116, 144, 129, 145, 43, 97, 52, 122, 347, 369, 370,
-];
-const QUOTE_SET_FIELDS: &[u32] = &[
+]);
+static QUOTE_SET_FIELDS: FieldPositions = positions(&[
     302, 311, 312, 309, 305, 310, 313, 314, 315, 316, 317, 436, 435, 308, 306, 307, 367, 304, 295,
-];
-const QUOTE_ENTRY_FIELDS: &[u32] = &[
+]);
+static QUOTE_ENTRY_FIELDS: FieldPositions = positions(&[
     299, 55, 65, 48, 22, 167, 200, 205, 201, 202, 206, 231, 223, 207, 106, 107, 132, 133, 134, 135,
     62, 188, 190, 189, 191, 60, 336, 64, 40, 193, 192, 15,
-];
+]);
 
 fn validate_field_shape(tag: u32, kind: &str) -> Result<(), String> {
     if matches!(
@@ -590,16 +610,24 @@ fn validate_field_shape(tag: u32, kind: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_field_scopes(message: &super::frame::FixMessage, kind: &str) -> Result<(), String> {
+fn validate_field_scopes(
+    message: &FixMessage,
+    kind: &str,
+    root: &FieldPositions,
+) -> Result<(), String> {
     let mut body_started = false;
     // The current MassQuote contract has exactly one set and one entry. Walk
     // original fields in place so extensions cannot move a field across scopes.
     let mut quote_scope = 0;
-    let mut previous = None;
+    let mut previous = 0;
     let mut needs_delimiter = false;
     for (tag, _) in &message.fields {
         validate_field_shape(*tag, kind)?;
-        if HEADER_FIELDS.contains(tag) {
+        let index = *tag as usize;
+        if HEADER_FIELDS
+            .get(index)
+            .is_some_and(|position| *position != 0)
+        {
             if body_started {
                 return Err(format!("header tag {tag} after message body"));
             }
@@ -608,37 +636,44 @@ fn validate_field_scopes(message: &super::frame::FixMessage, kind: &str) -> Resu
         body_started = true;
         if kind == "i" && *tag == 296 {
             quote_scope = 1;
-            previous = None;
+            previous = 0;
             needs_delimiter = true;
             continue;
         }
-        let scope = match quote_scope {
-            1 => QUOTE_SET_FIELDS,
-            2 => QUOTE_ENTRY_FIELDS,
-            _ => scalar_fields(kind),
+        let (scope, delimiter) = match quote_scope {
+            1 => (&QUOTE_SET_FIELDS, tags::QUOTE_SET_ID),
+            2 => (&QUOTE_ENTRY_FIELDS, tags::QUOTE_ENTRY_ID),
+            _ => (root, 0),
         };
-        if needs_delimiter && Some(tag) != scope.first() {
-            return Err(format!("missing MassQuote group delimiter {}", scope[0]));
+        if needs_delimiter && *tag != delimiter {
+            return Err(format!("missing MassQuote group delimiter {delimiter}"));
         }
         needs_delimiter = false;
         // User-defined tags are single-value extensions by contract. No
         // custom repeating groups or length/data encoding is inferred from
         // their values; repeated custom tags are rejected by validate_profile.
+        // Accept ManualOrderIndicator as an optional scalar on order requests only.
+        if *tag == 1028 && matches!(kind, "D" | "F" | "G") {
+            continue;
+        }
         if *tag >= 5000 {
             continue;
         }
-        let position = scope.iter().position(|known| known == tag).ok_or_else(|| {
-            format!("unsupported tag {tag} in message {kind} scope {quote_scope}")
-        })?;
+        let position = scope.get(index).copied().unwrap_or(0);
+        if position == 0 {
+            return Err(format!(
+                "unsupported tag {tag} in message {kind} scope {quote_scope}"
+            ));
+        }
         if quote_scope != 0 {
-            if previous.is_some_and(|prev| position <= prev) {
+            if position <= previous {
                 return Err("MassQuote group fields out of order".into());
             }
-            previous = Some(position);
+            previous = position;
         }
         if kind == "i" && *tag == 295 {
             quote_scope = 2;
-            previous = None;
+            previous = 0;
             needs_delimiter = true;
         }
     }
@@ -648,29 +683,27 @@ fn validate_field_scopes(message: &super::frame::FixMessage, kind: &str) -> Resu
     Ok(())
 }
 
-fn validate_profile(message: &super::frame::FixMessage, kind: &str) -> Result<(), String> {
-    let required: &[u32] = match kind {
-        "A" => &[98, 108],
-        "0" | "5" => &[],
-        "1" => &[112],
-        "2" => &[7, 16],
-        "3" => &[45],
-        "4" => &[36],
-        "D" => &[11, 21, 55, 54, 60, 40, 38],
-        "F" => &[11, 41, 55, 54, 60],
-        "G" => &[11, 41, 21, 55, 54, 60, 40, 38],
-        "8" => &[37, 17, 20, 150, 39, 55, 54, 151, 14, 6],
-        "9" => &[37, 11, 41, 39, 434],
-        "i" => &[117, 296, 302, 311, 304, 295, 299, 55],
-        "b" => &[297],
-        "d" => &[320, 322, 323, 393],
-        "j" => &[372, 380],
-        _ => return Ok(()),
+fn validate_profile<'a>(
+    message: &'a FixMessage,
+    kind: &str,
+    seen: &mut [Option<&'a str>; TAG_LIMIT],
+) -> Result<(), String> {
+    let Some((scalars, required)) = message_profile(kind) else {
+        return Ok(());
     };
-    validate_field_scopes(message, kind)?;
-    let mut seen = std::collections::HashSet::new();
+    validate_field_scopes(message, kind, scalars)?;
+    // Standard tags are directly indexed. Only frames containing extensions
+    // allocate a set, so a large extension list still validates in linear time.
+    let mut extensions = None;
     for (tag, value) in &message.fields {
-        if !seen.insert(*tag) {
+        let duplicate = if let Some(slot) = seen.get_mut(*tag as usize) {
+            slot.replace(value).is_some()
+        } else {
+            !extensions
+                .get_or_insert_with(std::collections::HashSet::new)
+                .insert(*tag)
+        };
+        if duplicate {
             return Err(format!("duplicate tag {tag}"));
         }
         if value.is_empty() {
@@ -694,31 +727,33 @@ fn validate_profile(message: &super::frame::FixMessage, kind: &str) -> Result<()
         }
     }
     for tag in required {
-        if !seen.contains(tag) {
+        if seen[*tag as usize].is_none() {
             return Err(format!("missing required tag {tag} in {kind}"));
         }
     }
-    if let Some(t) = message.get(60) {
-        validate_timestamp(t)?;
+    if let Some(timestamp) = seen[60] {
+        validate_timestamp(timestamp)?;
     }
     if matches!(kind, "D" | "G") {
-        if message.get(21) != Some("1") {
+        if seen[21] != Some("1") {
             return Err("only automated private execution HandlInst=1 is supported".into());
         }
-        if message.get(59).unwrap_or("0") != "0" {
+        if seen[59].unwrap_or("0") != "0" {
             return Err("only DAY TimeInForce=0 is supported".into());
         }
     }
     Ok(())
 }
 
-pub fn decode(message: &super::frame::FixMessage) -> Result<Inbound, String> {
+pub fn decode(message: &FixMessage) -> Result<Inbound, String> {
     let kind = message.msg_type().ok_or("missing MsgType(35)")?;
-    validate_profile(message, kind)?;
-    let get = |tag| message.get(tag);
+    let mut seen = [None; TAG_LIMIT];
+    validate_profile(message, kind, &mut seen)?;
+    let get = |tag: u32| seen[tag as usize];
     let need = |tag| get(tag).ok_or_else(|| format!("missing tag {tag}"));
     let text = |tag| need(tag).map(str::to_string);
     let dec = |tag| parse_decimal(need(tag)?);
+    let optional_decimal = |tag| get(tag).map(parse_decimal).transpose();
     let positive = |tag| -> Result<Decimal, String> {
         let value = dec(tag)?;
         if value <= Decimal::ZERO {
@@ -754,10 +789,7 @@ pub fn decode(message: &super::frame::FixMessage) -> Result<Inbound, String> {
         if typ == OrderType::Limit {
             positive(44)
         } else {
-            get(44)
-                .map(parse_decimal)
-                .transpose()
-                .map(|x| x.unwrap_or(Decimal::ZERO))
+            Ok(optional_decimal(44)?.unwrap_or(Decimal::ZERO))
         }
     };
     match kind {
@@ -863,10 +895,7 @@ pub fn decode(message: &super::frame::FixMessage) -> Result<Inbound, String> {
             // This profile maintains a two-sided quote snapshot. Missing sides
             // are withdrawals, as are explicit zero price/size values.
             let quote_value = |tag| -> Result<Decimal, String> {
-                let value = get(tag)
-                    .map(parse_decimal)
-                    .transpose()?
-                    .unwrap_or(Decimal::ZERO);
+                let value = optional_decimal(tag)?.unwrap_or(Decimal::ZERO);
                 if value < Decimal::ZERO {
                     return Err(format!("negative quote tag {tag}"));
                 }
@@ -899,39 +928,29 @@ pub fn decode(message: &super::frame::FixMessage) -> Result<Inbound, String> {
             if need(20)? != "0" {
                 return Err("only new execution transactions are supported".into());
             }
-            if !matches!(need(150)?, "0" | "1" | "2" | "4" | "5" | "8" | "C") {
+            let event = need(150)?;
+            if !matches!(event, "0" | "1" | "2" | "4" | "5" | "8" | "C") {
                 return Err("unsupported ExecType".into());
             }
-            if matches!(need(150)?, "4" | "5") && get(11).is_some() && get(41).is_none() {
-                // Unsolicited cancellations (for example market remainder)
-                // need not identify a cancel request. Replacements always do.
-                if need(150)? == "5" {
-                    return Err("replacement missing OrigClOrdID".into());
-                }
+            if event == "5" && get(11).is_some() && get(41).is_none() {
+                return Err("replacement missing OrigClOrdID".into());
             }
-            let is_fill = matches!(need(150)?, "1" | "2");
+            let is_fill = matches!(event, "1" | "2");
             let cum = dec(14)?;
             let remaining = dec(151)?;
             let avg = dec(6)?;
             if cum < Decimal::ZERO || remaining < Decimal::ZERO || avg < Decimal::ZERO {
                 return Err("negative execution aggregate".into());
             }
-            let last_price = if is_fill {
-                positive(31)?
-            } else {
-                get(31)
-                    .map(parse_decimal)
-                    .transpose()?
-                    .unwrap_or(Decimal::ZERO)
+            let fill_value = |tag| {
+                if is_fill {
+                    positive(tag)
+                } else {
+                    Ok(optional_decimal(tag)?.unwrap_or(Decimal::ZERO))
+                }
             };
-            let last_quantity = if is_fill {
-                positive(32)?
-            } else {
-                get(32)
-                    .map(parse_decimal)
-                    .transpose()?
-                    .unwrap_or(Decimal::ZERO)
-            };
+            let last_price = fill_value(31)?;
+            let last_quantity = fill_value(32)?;
             Ok(Inbound::ExecutionReport(ExecReportData {
                 exchange_id: text(37)?,
                 cl_ord_id: get(11).unwrap_or("").into(),
@@ -940,14 +959,8 @@ pub fn decode(message: &super::frame::FixMessage) -> Result<Inbound, String> {
                 state: ord_status_from_fix(need(39)?)?,
                 is_fill,
                 side: side_from_fix(need(54)?)?,
-                price: get(44)
-                    .map(parse_decimal)
-                    .transpose()?
-                    .unwrap_or(Decimal::ZERO),
-                quantity: get(38)
-                    .map(parse_decimal)
-                    .transpose()?
-                    .unwrap_or(cum + remaining),
+                price: optional_decimal(44)?.unwrap_or(Decimal::ZERO),
+                quantity: optional_decimal(38)?.unwrap_or(cum + remaining),
                 remaining,
                 last_price,
                 last_quantity,

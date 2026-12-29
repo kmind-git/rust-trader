@@ -2,7 +2,12 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+
+use crate::fix::config::FixConfig;
+use crate::fix::log::LogConfig;
+use crate::fix::session::{Callback, Initiator, InitiatorConfig};
 
 /// Packaged binaries live in ROOT/bin; Cargo builds locate their source root
 /// from the executable's ancestors, never from the caller's working directory.
@@ -63,6 +68,8 @@ impl RuntimeSettings {
                 "APP_LOG_PATH",
                 "APP_LOG_RETENTION_DAYS",
                 "FIX_LOG_RETENTION_DAYS",
+                "BIND_IP",
+                "FIX_PORT",
                 "REST_PORT",
                 "START_TIMEOUT",
                 "STOP_TIMEOUT",
@@ -93,10 +100,94 @@ impl RuntimeSettings {
     }
 
     pub fn value(&self, key: &str, default: &str) -> String {
+        self.configured_value(key)
+            .unwrap_or_else(|| default.to_owned())
+    }
+
+    fn configured_value(&self, key: &str) -> Option<String> {
         std::env::var(key)
             .ok()
             .or_else(|| self.values.get(key).cloned())
-            .unwrap_or_else(|| default.to_string())
+    }
+
+    /// FIX and REST share a bind address. Legacy installations default to IPv4 wildcard.
+    pub fn bind_ip(&self) -> io::Result<IpAddr> {
+        self.configured_value("BIND_IP")
+            .map_or(Ok(Ipv4Addr::UNSPECIFIED.into()), |value| {
+                value
+                    .parse()
+                    .map_err(|_| io::Error::other("BIND_IP must be an IPv4 or IPv6 address"))
+            })
+    }
+
+    /// Only a default QuickFIX configuration inherits this optional port.
+    pub fn fix_port(&self, configured_port: u16) -> io::Result<u16> {
+        self.configured_value("FIX_PORT")
+            .map_or(Ok(configured_port), |value| {
+                value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&port| port != 0)
+                    .ok_or_else(|| {
+                        io::Error::other("FIX_PORT must be an integer between 1 and 65535")
+                    })
+            })
+    }
+
+    /// Load the shared connector settings used by the client and playback binaries.
+    /// A user-supplied settings file can point to a separate exchange.
+    pub fn connect_initiator(
+        &self,
+        binary: &str,
+        explicit_settings: Option<&str>,
+        sender_comp_id: &str,
+        callback: Box<dyn Callback + Send>,
+    ) -> Result<Initiator, String> {
+        self.init_logging(binary)
+            .map_err(|e| format!("unable to initialize application log: {e}"))?;
+        let fallback = self.root.join("configs/qf_connector_settings");
+        let fix_path =
+            explicit_settings.map_or(fallback.to_string_lossy(), std::borrow::Cow::Borrowed);
+        let config = FixConfig::load_file(&fix_path)
+            .map_err(|e| format!("unable to load fix settings {fix_path}: {e}"))?;
+        let settings = config
+            .initiator(Some(sender_comp_id))
+            .map_err(|e| e.to_string())?;
+        FixConfig::validate_supported_runtime(&settings).map_err(|e| e.to_string())?;
+
+        let section = "initiator [SESSION]";
+        let required = |key| {
+            settings
+                .required(section, key)
+                .map(str::to_owned)
+                .map_err(|e| e.to_string())
+        };
+        let mut host = required("SocketConnectHost")?;
+        let mut port = settings
+            .required_u16(section, "SocketConnectPort")
+            .map_err(|e| e.to_string())?;
+        if explicit_settings.is_none() {
+            let bind_ip = self.bind_ip().map_err(|e| e.to_string())?;
+            if !bind_ip.is_unspecified() {
+                host = bind_ip.to_string();
+            }
+            port = self.fix_port(port).map_err(|e| e.to_string())?;
+        }
+        let mut log = LogConfig::from_settings(&settings, &format!("logs/{binary}"))
+            .map_err(|e| e.to_string())?;
+        log.dir = resolve(&self.root, &log.dir).to_string_lossy().into_owned();
+        let config = InitiatorConfig {
+            sender_comp_id: required("SenderCompID")?,
+            target_comp_id: required("TargetCompID")?,
+            host,
+            port,
+            heart_bt_int: settings
+                .required_u32(section, "HeartBtInt")
+                .map_err(|e| e.to_string())?,
+            log,
+        };
+        Initiator::connect(config, callback)
+            .map_err(|e| format!("unable to connect to exchange: {e}"))
     }
 
     pub fn days(&self, key: &str) -> io::Result<u32> {
@@ -252,6 +343,25 @@ impl Drop for ReadyFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// The second column of trading commands and playback rows can be a quoted symbol.
+pub fn command_fields(line: &str) -> Vec<&str> {
+    let line = line.trim();
+    if let Some((first, rest)) = line.split_once(char::is_whitespace) {
+        if let Some(quoted) = rest.trim_start().strip_prefix('"') {
+            if let Some((symbol, tail)) = quoted.split_once('"') {
+                if symbol.contains(' ')
+                    && (tail.is_empty() || tail.starts_with(char::is_whitespace))
+                {
+                    let mut fields = vec![first, symbol];
+                    fields.extend(tail.split_whitespace());
+                    return fields;
+                }
+            }
+        }
+    }
+    line.split_whitespace().collect()
 }
 
 #[cfg(test)]

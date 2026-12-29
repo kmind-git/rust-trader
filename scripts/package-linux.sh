@@ -13,6 +13,10 @@ cd "$SOURCE_ROOT"
 TRIPLE=x86_64-unknown-linux-musl
 PKG="rust-trader-${RELEASE_ID}-linux-x86_64-musl"
 GIT_SHA="${GITHUB_SHA:-$(git rev-parse HEAD)}"
+GIT_DIRTY=false
+if [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then
+    GIT_DIRTY=true
+fi
 RUNNER_DESC="${CI_RUNNER:-$(uname -srmo)}"
 BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # Staging remains beside output, including when called outside the repository.
@@ -33,25 +37,26 @@ done
 cp configs/playback.txt "$ROOT/examples/playback.txt"
 cp deploy/rust-trader.service "$ROOT/systemd/rust-trader.service.in"
 cp traderctl "$ROOT/traderctl"
-cp LICENSE "$ROOT/LICENSE"
-cp DEPLOY.md "$ROOT/DEPLOY.md"
+cp LICENSE DEPLOY.md FEATURES.md "$ROOT/"
 for bin in "$ROOT"/bin/*; do
     name="$(basename "$bin")"
     description="$(file -b "$bin")"
     echo "$name: $description"
     [[ "$description" =~ ELF\ 64-bit\ LSB.*x86-64 ]] || { echo "FATAL: $name is not x86-64 ELF" >&2; exit 1; }
     [[ "$description" =~ statically\ linked|static-pie\ linked ]] || { echo "FATAL: $name is not static" >&2; exit 1; }
-    if readelf -l "$bin" | grep -q INTERP; then
+    headers="$(readelf -l "$bin")"
+    if [[ "$headers" == *INTERP* ]]; then
         echo "FATAL: $name has a dynamic interpreter" >&2; exit 1
     fi
-    if readelf -d "$bin" 2>/dev/null | grep -q NEEDED; then
+    dynamic="$(readelf -d "$bin")"
+    if [[ "$dynamic" == *NEEDED* ]]; then
         echo "FATAL: $name requires shared libraries" >&2; exit 1
     fi
 done
-if grep -rlq $'\r' "$ROOT/configs" "$ROOT/defaults" "$ROOT/examples" "$ROOT/systemd" "$ROOT/traderctl" "$ROOT/LICENSE" "$ROOT/DEPLOY.md"; then
+if grep -rlq $'\r' "$ROOT/configs" "$ROOT/defaults" "$ROOT/examples" "$ROOT/systemd" "$ROOT"/{traderctl,LICENSE,DEPLOY.md,FEATURES.md}; then
     echo 'FATAL: CRLF found in text payload' >&2; exit 1
 fi
-chmod 644 "$ROOT"/configs/* "$ROOT"/defaults/* "$ROOT"/examples/* "$ROOT"/systemd/* "$ROOT/LICENSE" "$ROOT/DEPLOY.md"
+chmod 644 "$ROOT"/configs/* "$ROOT"/defaults/* "$ROOT"/examples/* "$ROOT"/systemd/* "$ROOT"/{LICENSE,DEPLOY.md,FEATURES.md}
 chmod 755 "$ROOT/traderctl"
 LOCK_SHA="$(sha256sum Cargo.lock | cut -d' ' -f1)"
 cat > "$ROOT/BUILD-INFO.json" <<EOF
@@ -59,6 +64,7 @@ cat > "$ROOT/BUILD-INFO.json" <<EOF
   "release_id": "$RELEASE_ID",
   "version": "$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)",
   "git_sha": "$GIT_SHA",
+  "git_dirty": $GIT_DIRTY,
   "rustc": "$(rustc -Vv | tr '\n' ' ' | sed 's/ *$//')",
   "target": "$TRIPLE",
   "build_command": "cargo build --locked --release --target $TRIPLE --bins",

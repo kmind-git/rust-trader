@@ -6,6 +6,8 @@ from pathlib import Path
 import datetime as dt
 from decimal import Decimal
 import os
+import json
+import urllib.request
 import socket
 import subprocess
 import time
@@ -89,14 +91,15 @@ def wire(kind, seq, sender, fields=(), target="GOX"):
     return data + f"10={sum(data) % 256:03}".encode() + SOH
 
 class Peer:
-    def __init__(self, port, sender, extensions=()):
-        self.sender, self.seq, self.buffer = sender, 0, b""
+    def __init__(self, port, sender, extensions=(), *, last_sent=0, host="127.0.0.1"):
+        self.sender, self.seq, self.buffer = sender, last_sent, b""
         self.remote = "GOX"
-        self.socket = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.socket = socket.create_connection((host, port), timeout=5)
         self.socket.settimeout(5)
         self.exec_ids = set()
         self.send("A", [(98, "0"), (108, "30"), *extensions])
-        self.until(lambda m: m[35] == "A")
+        self.logon = self.receive()
+        assert self.logon[35] == "A", self.logon
 
     def send(self, kind, fields=()):
         self.seq += 1
@@ -127,8 +130,8 @@ class Peer:
                 return msg
         raise AssertionError("expected message never arrived")
 
-    def order(self, ident, side, qty, price=None, extensions=()):
-        f = [(11, ident), (21, "1"), (55, "AAPL"), (54, side), (60, timestamp()),
+    def order(self, ident, side, qty, price=None, extensions=(), symbol="AAPL"):
+        f = [(11, ident), (21, "1"), (55, symbol), (54, side), (60, timestamp()),
              (40, "1" if price is None else "2"), (38, qty)]
         if price is not None:
             f.append((44, price))
@@ -145,6 +148,45 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+def check_reconnect(port):
+    peer = Peer(port, "RECONNECT")
+    assert peer.logon[34] == "1"
+    peer.send("1", [(112, "before-drop")])
+    last = peer.until(lambda m: m.get(112) == "before-drop")
+    # Drop TCP without sending FIX Logout. Wait for the server to close its half.
+    peer.socket.shutdown(socket.SHUT_WR)
+    assert peer.socket.recv(1) == b""
+    peer.socket.close()
+
+    peer = Peer(port, "RECONNECT", last_sent=peer.seq)
+    assert int(peer.logon[34]) == int(last[34]) + 1, (last, peer.logon)
+    report = peer.order("after-drop", "1", "1", "1")
+    assert report[150] == "0", report
+    peer.send("5")
+    logout = peer.until(lambda m: m[35] == "5")
+    assert peer.socket.recv(1) == b""
+    peer.socket.close()
+
+    missing = peer.seq + 1
+    peer = Peer(port, "RECONNECT", [(141, "N")], last_sent=missing)
+    assert int(peer.logon[34]) == int(logout[34]) + 1
+    request = peer.until(lambda m: m[35] == "2")
+    assert int(request[7]) == missing, request
+    peer.socket.sendall(wire("4", missing, peer.sender,
+                             [(43, "Y"), (122, timestamp()), (123, "Y"), (36, str(missing + 1))]))
+    peer.send("1", [(112, "recovered")])
+    peer.until(lambda m: m.get(112) == "recovered")
+    peer.close()
+    peer = Peer(port, "RECONNECT", [(141, "Y")])
+    assert peer.logon[34] == "1" and peer.logon[141] == "Y"
+    peer.send("1", [(112, "after-reset")])
+    peer.until(lambda m: m.get(112) == "after-reset")
+    peer.close()
+    peer = Peer(port, "RECONNECT")
+    assert peer.logon[34] == "1", peer.logon
+    peer.close()
+    print("PASS: FIX reconnect, bidirectional sequence continuity, gap recovery and explicit reset")
 
 def check_outbound(binary):
     """Use an independent mock acceptor to inspect our client/playback bytes."""
@@ -174,7 +216,7 @@ Logging=N
         args = [str(exe), "-fix", str(cfg)]
         if binary == "playback":
             quotes = out / "quotes.txt"
-            quotes.write_text("+0s AAPL 10 99 10 101\n")
+            quotes.write_text("+0s \"BRK B\" 10 99 10 101\n")
             args += ["-file", str(quotes)]
         proc = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.PIPE, stdout=log, stderr=log, text=True)
         peer = None
@@ -187,19 +229,20 @@ Logging=N
             assert peer.receive()[35] == "A"
             peer.send("A", [(98, "0"), (108, "30"), (9001, "initiator-logon")])
             peer.send("d", [(320, "bootstrap"), (322, "1"), (323, "4"),
-                            (393, "1"), (55, "AAPL"), (48, "2"), (22, "8"),
+                            (393, "1"), (55, "BRK B"), (48, "2"), (22, "8"),
                             (15, "USD"), (9001, "initiator-security")])
             if binary == "client":
-                proc.stdin.write("buy AAPL 10 100\n")
+                proc.stdin.write("buy \"BRK B\" 10 100\n")
                 proc.stdin.flush()
                 order = peer.until(lambda m: m[35] == "D")
+                assert order[55] == "BRK B"
                 assert order[40] == "2", "client reversed limit OrdType"
                 # Ack to give the client a standard active order record.
                 peer.send("8", [(37, "ex1"), (17, "ack1"), (20, "0"), (150, "0"), (39, "0"),
-                                (11, order[11]), (55, "AAPL"), (54, "1"), (38, "10"),
+                                (11, order[11]), (55, "BRK B"), (54, "1"), (38, "10"),
                                 (40, "2"), (44, "100"), (151, "10"), (14, "0"), (6, "0"),
                                 (1, "ignored-account"), (9001, "initiator-report")])
-                proc.stdin.write("buy AAPL 2\n")
+                proc.stdin.write("buy \"BRK B\" 2\n")
                 proc.stdin.flush()
                 market = peer.until(lambda m: m[35] == "D")
                 assert market[40] == "1", "client reversed market OrdType"
@@ -211,6 +254,7 @@ Logging=N
                 proc.stdin.flush()
             else:
                 quote = peer.until(lambda m: m[35] == "i")
+                assert quote[55] == "BRK B"
                 assert quote[132] == "99" or Decimal(quote[132]) == 99
             peer.until(lambda m: m[35] == "5")
             peer.send("5")
@@ -245,10 +289,14 @@ Logging=Y
 FileLogPath={session_log.as_posix()}
 [SESSION]
 TargetCompID=TAKER
+[SESSION]
+TargetCompID=RECONNECT
 """)
     exe = ROOT / "target/debug" / ("exchange.exe" if os.name == "nt" else "exchange")
+    instruments = out / "instruments.txt"
+    instruments.write_text("1 IBM\n2 AAPL\n3 BRK  B\n")
     with (out / "exchange.log").open("w") as log:
-        proc = subprocess.Popen([str(exe), "-fix", str(cfg), "-port", str(http)], cwd=ROOT,
+        proc = subprocess.Popen([str(exe), "-fix", str(cfg), "-instruments", str(instruments), "-port", str(http)], cwd=ROOT,
                                 stdin=subprocess.PIPE, stdout=log, stderr=log, text=True)
         try:
             deadline = time.monotonic() + 10
@@ -261,28 +309,34 @@ TargetCompID=TAKER
                 except OSError:
                     assert time.monotonic() < deadline, "exchange startup timed out"
                     time.sleep(.05)
+            check_reconnect(port)
             maker = Peer(port, "MAKER", [(383, "8192"), (9001, "compatible-logon")])
             taker = Peer(port, "TAKER", [(9002, "compatible-logon")])
             r = maker.order("ask-alpha", "2", "4", "100",
-                            [(1, "ignored-account"), (9001, "compatible-new"), (9002, "extra")])
+                            [(1, "ignored-account"), (1028, "N"), (9001, "compatible-new"), (9002, "extra")], symbol="BRK  B")
             assert r[150] == "0" and Decimal(r[6]) == 0
-            r = taker.order("buy-alpha", "1", "10", "100")
+            r = taker.order("buy-alpha", "1", "10", "100", symbol="BRK  B")
             if r[150] == "0":
                 r = taker.until(lambda m: m[35] == "8" and m.get(150) == "1")
             assert Decimal(r[14]) == 4 and Decimal(r[151]) == 6 and Decimal(r[6]) == 100
+            assert r[55] == "BRK  B"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            for endpoint in ("book", "stats"):
+                with opener.open(f"http://127.0.0.1:{http}/api/{endpoint}/BRK%20%20B", timeout=3) as response:
+                    assert json.load(response)["symbol"] == "BRK  B"
             order_id = r[37]
-            taker.send("G", [(41, "buy-alpha"), (11, "buy-beta"), (21, "1"), (55, "AAPL"),
+            taker.send("G", [(41, "buy-alpha"), (11, "buy-beta"), (21, "1"), (55, "BRK  B"),
                              (54, "1"), (60, timestamp()), (40, "2"), (38, "10"), (44, "100"),
-                             (1, "ignored-account"), (9001, "compatible-replace")])
+                             (1, "ignored-account"), (1028, "Y"), (9001, "compatible-replace")])
             r = taker.until(lambda m: m[35] == "8" and m.get(150) == "5")
-            assert r[11] == "buy-beta" and r[41] == "buy-alpha"
+            assert r[55] == "BRK  B" and r[11] == "buy-beta" and r[41] == "buy-alpha"
             assert r[37] == order_id and r[39] == "1"
             assert Decimal(r[14]) == 4 and Decimal(r[151]) == 6 and Decimal(r[6]) == 100
-            taker.send("F", [(41, "buy-beta"), (11, "cancel-beta"), (55, "AAPL"),
+            taker.send("F", [(41, "buy-beta"), (11, "cancel-beta"), (55, "BRK  B"),
                              (54, "1"), (60, timestamp()), (38, "10"),
-                             (1, "ignored-account"), (9001, "compatible-cancel")])
+                             (1, "ignored-account"), (1028, "N"), (9001, "compatible-cancel")])
             r = taker.until(lambda m: m[35] == "8" and m.get(150) == "4")
-            assert r[11] == "cancel-beta" and r[41] == "buy-beta"
+            assert r[55] == "BRK  B" and r[11] == "cancel-beta" and r[41] == "buy-beta"
             assert Decimal(r[14]) == 4 and Decimal(r[151]) == 0
             taker.send("F", [(41, "missing"), (11, "cancel-missing"), (55, "AAPL"),
                              (54, "1"), (60, timestamp()), (38, "1")])
@@ -302,6 +356,8 @@ TargetCompID=TAKER
                 [(t, "3" if t == 40 else v) for t, v in valid_order],
                 [*valid_order, (59, "4")],
                 [*valid_order, (9001, "duplicate")],
+                [*valid_order, (1028, "N"), (1028, "Y")],
+                [*valid_order, (1029, "N")],
                 [*valid_order, (78, "1"), (79, "unknown-group"), (80, "1")],
                 [*valid_order, (95, "4"), (96, "data")],
             ]

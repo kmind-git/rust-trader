@@ -1,7 +1,7 @@
 //! FIX 4.2 tag=value framing: parse a message off a stream, and serialize one
 //! back with correct BodyLength (9) and CheckSum (10) fields.
 
-use std::io::{BufRead, Error, ErrorKind};
+use std::io::{self, BufRead, Error, ErrorKind, Read, Write};
 
 pub const SOH: u8 = 0x01;
 
@@ -42,15 +42,15 @@ const MAX_PREFIX_SIZE: usize = 64;
 pub struct FrameReader<R> {
     reader: R,
     pending: Vec<u8>,
-    total: Option<usize>,
+    layout: Option<FrameLayout>,
 }
 
-impl<R: std::io::Read> FrameReader<R> {
+impl<R: Read> FrameReader<R> {
     pub fn new(reader: R) -> Self {
         Self {
             reader,
             pending: Vec::new(),
-            total: None,
+            layout: None,
         }
     }
 
@@ -64,62 +64,39 @@ impl<R: std::io::Read> FrameReader<R> {
         &self.reader
     }
 
-    pub fn read_message(&mut self) -> std::io::Result<Option<FixMessage>> {
+    pub fn read_message(&mut self) -> io::Result<Option<FixMessage>> {
+        let mut buf = [0; 8192];
+        self.read_with(|reader, pending, remaining| {
+            // A plain Read cannot return over-read bytes to its caller.
+            let want = remaining.unwrap_or(1).min(buf.len());
+            let n = reader.read(&mut buf[..want])?;
+            pending.extend_from_slice(&buf[..n]);
+            Ok(n)
+        })
+    }
+
+    fn read_with(
+        &mut self,
+        mut append: impl FnMut(&mut R, &mut Vec<u8>, Option<usize>) -> io::Result<usize>,
+    ) -> io::Result<Option<FixMessage>> {
         loop {
-            if self.total.is_none() {
-                let first_end = self.pending.iter().position(|b| *b == SOH);
-                let second_end = first_end.and_then(|first| {
-                    self.pending[first + 1..]
-                        .iter()
-                        .position(|b| *b == SOH)
-                        .map(|relative| first + 1 + relative)
-                });
-                if let (Some(first_end), Some(second_end)) = (first_end, second_end) {
-                    let begin = &self.pending[..first_end];
-                    if !begin.starts_with(b"8=") || begin.len() <= 2 {
-                        return Err(invalid("expected 8=BeginString"));
-                    }
-                    let length = &self.pending[first_end + 1..second_end];
-                    if !length.starts_with(b"9=")
-                        || length.len() <= 2
-                        || !length[2..].iter().all(u8::is_ascii_digit)
-                    {
-                        return Err(invalid("expected numeric 9=BodyLength"));
-                    }
-                    let body_len = std::str::from_utf8(&length[2..])
-                        .unwrap()
-                        .parse::<usize>()
-                        .map_err(|_| invalid("bad BodyLength"))?;
-                    let total = (second_end + 1)
-                        .checked_add(body_len)
-                        .and_then(|n| n.checked_add(7))
-                        .filter(|n| *n <= MAX_MESSAGE_SIZE)
-                        .ok_or_else(|| invalid("FIX message exceeds maximum size"))?;
-                    if body_len < 5 {
-                        return Err(invalid("BodyLength too small"));
-                    }
-                    self.total = Some(total);
-                } else if self.pending.len() >= MAX_PREFIX_SIZE {
-                    return Err(invalid("FIX length header exceeds maximum size"));
-                }
+            if self.layout.is_none() {
+                self.layout = FrameLayout::parse(&self.pending)?;
             }
-            if let Some(total) = self.total {
-                if self.pending.len() == total {
-                    let message = parse_wire(&self.pending)?;
-                    self.pending.clear();
-                    self.total = None;
-                    return Ok(Some(message));
-                }
+            if let Some(layout) = self
+                .layout
+                .filter(|layout| layout.total == self.pending.len())
+            {
+                let message = parse_wire(&self.pending, layout)?;
+                self.pending.clear();
+                self.layout = None;
+                return Ok(Some(message));
             }
-            let mut buf = [0u8; 8192];
-            let want = self
-                .total
-                .map(|n| (n - self.pending.len()).min(buf.len()))
-                .unwrap_or(1);
-            match self.reader.read(&mut buf[..want]) {
+            let remaining = self.layout.map(|layout| layout.total - self.pending.len());
+            match append(&mut self.reader, &mut self.pending, remaining) {
                 Ok(0) if self.pending.is_empty() => return Ok(None),
                 Ok(0) => return Err(broken()),
-                Ok(n) => self.pending.extend_from_slice(&buf[..n]),
+                Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
@@ -127,22 +104,84 @@ impl<R: std::io::Read> FrameReader<R> {
     }
 }
 
-pub fn read_message<R: BufRead>(reader: &mut R) -> std::io::Result<Option<FixMessage>> {
-    FrameReader::new(reader).read_message()
+impl<R: BufRead> FrameReader<R> {
+    pub(crate) fn read_buffered_message(&mut self) -> io::Result<Option<FixMessage>> {
+        self.read_with(|reader, pending, remaining| {
+            let available = reader.fill_buf()?;
+            let n = if let Some(remaining) = remaining {
+                remaining.min(available.len())
+            } else {
+                // Consume at most through the second SOH. BufRead retains
+                // bytes belonging to the body or any subsequent message.
+                let prefix = &available[..available.len().min(MAX_PREFIX_SIZE - pending.len())];
+                let first_found = usize::from(pending.contains(&SOH));
+                prefix
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| **b == SOH)
+                    .nth(1 - first_found)
+                    .map_or(prefix.len(), |(i, _)| i + 1)
+            };
+            pending.extend_from_slice(&available[..n]);
+            reader.consume(n);
+            Ok(n)
+        })
+    }
 }
 
-fn parse_wire(wire: &[u8]) -> std::io::Result<FixMessage> {
+pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<FixMessage>> {
+    FrameReader::new(reader).read_buffered_message()
+}
+
+#[derive(Clone, Copy)]
+struct FrameLayout {
+    begin_end: usize,
+    body_start: usize,
+    total: usize,
+}
+
+impl FrameLayout {
+    fn parse(prefix: &[u8]) -> io::Result<Option<Self>> {
+        let mut header = prefix.splitn(3, |b| *b == SOH);
+        let (Some(begin), Some(length), Some(_)) = (header.next(), header.next(), header.next())
+        else {
+            if prefix.len() >= MAX_PREFIX_SIZE {
+                return Err(invalid("FIX length header exceeds maximum size"));
+            }
+            return Ok(None);
+        };
+        if !begin.starts_with(b"8=") || begin.len() <= 2 {
+            return Err(invalid("expected 8=BeginString"));
+        }
+        let length_value = length
+            .strip_prefix(b"9=")
+            .filter(|value| !value.is_empty() && value.iter().all(u8::is_ascii_digit))
+            .ok_or_else(|| invalid("expected numeric 9=BodyLength"))?;
+        let body_len = std::str::from_utf8(length_value)
+            .unwrap()
+            .parse::<usize>()
+            .map_err(|_| invalid("bad BodyLength"))?;
+        let body_start = begin.len() + length.len() + 2;
+        let total = body_len
+            .checked_add(body_start + 7)
+            .filter(|n| *n <= MAX_MESSAGE_SIZE)
+            .ok_or_else(|| invalid("FIX message exceeds maximum size"))?;
+        if body_len < 5 {
+            return Err(invalid("BodyLength too small"));
+        }
+        Ok(Some(Self {
+            begin_end: begin.len(),
+            body_start,
+            total,
+        }))
+    }
+}
+
+fn parse_wire(wire: &[u8], layout: FrameLayout) -> io::Result<FixMessage> {
     if !wire.iter().all(|b| *b == SOH || (0x20..=0x7e).contains(b)) {
         return Err(invalid("only ASCII FIX fields are supported"));
     }
     let raw = std::str::from_utf8(wire).map_err(|_| invalid("invalid FIX text"))?;
-    let begin_end = wire.iter().position(|b| *b == SOH).ok_or_else(broken)?;
-    let length_end = begin_end
-        + 1
-        + wire[begin_end + 1..]
-            .iter()
-            .position(|b| *b == SOH)
-            .ok_or_else(broken)?;
     let checksum_start = wire.len() - 7;
     let trailer = &wire[checksum_start..];
     if &trailer[..3] != b"10=" || trailer[6] != SOH || !trailer[3..6].iter().all(u8::is_ascii_digit)
@@ -159,7 +198,7 @@ fn parse_wire(wire: &[u8]) -> std::io::Result<FixMessage> {
     if declared != u16::from(actual) {
         return Err(invalid("CheckSum mismatch"));
     }
-    let body = &raw[length_end + 1..checksum_start];
+    let body = &raw[layout.body_start..checksum_start];
     if !body.starts_with("35=") || !body.ends_with(SOH as char) {
         return Err(invalid(
             "MsgType must be third field and body must end with SOH",
@@ -170,7 +209,7 @@ fn parse_wire(wire: &[u8]) -> std::io::Result<FixMessage> {
         return Err(invalid("framing fields inside FIX body"));
     }
     Ok(FixMessage {
-        begin_string: raw[2..begin_end].to_owned(),
+        begin_string: raw[2..layout.begin_end].to_owned(),
         fields,
         raw: raw.to_owned(),
     })
@@ -183,8 +222,8 @@ fn invalid(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, msg)
 }
 
-fn parse_fields(body: &str) -> std::io::Result<Vec<(u32, String)>> {
-    let mut fields = Vec::new();
+fn parse_fields(body: &str) -> io::Result<Vec<(u32, String)>> {
+    let mut fields = Vec::with_capacity(16);
     for part in body
         .strip_suffix(SOH as char)
         .unwrap_or(body)
@@ -210,7 +249,12 @@ pub fn parse_body(body: &str) -> Vec<(u32, String)> {
 
 /// SendingTime (52) format, e.g. "20260912-19:24:59.056"
 pub fn utc_timestamp() -> String {
-    chrono::Utc::now().format("%Y%m%d-%H:%M:%S%.3f").to_string()
+    let mut timestamp = String::with_capacity(21);
+    chrono::Utc::now()
+        .format("%Y%m%d-%H:%M:%S%.3f")
+        .write_to(&mut timestamp)
+        .unwrap();
+    timestamp
 }
 
 /// serialize a message: 8=begin|9=len|35=type|34=seq|49=sender|56=target|52=ts|fields|10=chk|
@@ -222,20 +266,62 @@ pub fn frame(
     target: &str,
     fields: &[(u32, String)],
 ) -> Vec<u8> {
-    let mut body = String::new();
-    body.push_str(&format!("35={}\x01", msg_type));
-    body.push_str(&format!("34={}\x01", seq));
-    body.push_str(&format!("49={}\x01", sender));
-    body.push_str(&format!("56={}\x01", target));
-    body.push_str(&format!("52={}\x01", utc_timestamp()));
-    for (tag, value) in fields {
-        body.push_str(&format!("{}={}\x01", tag, value));
+    frame_with_header(begin_string, msg_type, seq, sender, target, fields, false)
+}
+
+pub(crate) fn frame_gap_fill(
+    begin_string: &str,
+    msg_type: &str,
+    seq: u64,
+    sender: &str,
+    target: &str,
+    fields: &[(u32, String)],
+) -> Vec<u8> {
+    frame_with_header(begin_string, msg_type, seq, sender, target, fields, true)
+}
+
+fn frame_with_header(
+    begin_string: &str,
+    msg_type: &str,
+    seq: u64,
+    sender: &str,
+    target: &str,
+    fields: &[(u32, String)],
+    gap_fill: bool,
+) -> Vec<u8> {
+    let timestamp = utc_timestamp();
+    let body_fields_len: usize = fields
+        .iter()
+        .map(|(tag, value)| tag.checked_ilog10().unwrap_or(0) as usize + 3 + value.len())
+        .sum();
+    // Five common header fields, four bytes per tag, including '=' and SOH.
+    let mut body_len = 20
+        + msg_type.len()
+        + seq.checked_ilog10().unwrap_or(0) as usize
+        + 1
+        + sender.len()
+        + target.len()
+        + timestamp.len()
+        + body_fields_len;
+    if gap_fill {
+        body_len += 10 + timestamp.len(); // 43=Y and 122=OrigSendingTime
     }
-    let mut message = format!("8={}\x019={}\x01", begin_string, body.len());
-    message.push_str(&body);
-    let checksum: u32 = message.bytes().map(|b| b as u32).sum::<u32>() % 256;
-    message.push_str(&format!("10={:03}\x01", checksum));
-    message.into_bytes()
+    let mut message = Vec::with_capacity(begin_string.len() + body_len + 23);
+    write!(
+        message,
+        "8={begin_string}\x019={body_len}\x0135={msg_type}\x0134={seq}\x0149={sender}\x0156={target}\x01"
+    ).unwrap();
+    if gap_fill {
+        write!(message, "43=Y\x0152={timestamp}\x01122={timestamp}\x01").unwrap();
+    } else {
+        write!(message, "52={timestamp}\x01").unwrap();
+    }
+    for (tag, value) in fields {
+        write!(message, "{tag}={value}\x01").unwrap();
+    }
+    let checksum = message.iter().copied().fold(0u8, u8::wrapping_add);
+    write!(message, "10={checksum:03}\x01").unwrap();
+    message
 }
 
 #[cfg(test)]
@@ -288,11 +374,12 @@ mod tests {
     fn decoder_retains_partial_message_across_timeouts_with_buffered_reader() {
         struct InterruptedStream {
             data: std::io::Cursor<Vec<u8>>,
+            timeout_after: u64,
             timed_out: bool,
         }
         impl std::io::Read for InterruptedStream {
             fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-                if self.data.position() >= 25 && !self.timed_out {
+                if self.data.position() >= self.timeout_after && !self.timed_out {
                     self.timed_out = true;
                     return Err(Error::new(ErrorKind::TimedOut, "simulated socket timeout"));
                 }
@@ -301,21 +388,29 @@ mod tests {
             }
         }
         let bytes = frame("FIX.4.2", "0", 1, "A", "B", &[]);
-        let source = InterruptedStream {
-            data: std::io::Cursor::new(bytes.clone()),
-            timed_out: false,
-        };
-        let mut reader = FrameReader::new(std::io::BufReader::with_capacity(8, source));
-        assert_eq!(
-            reader.read_message().unwrap_err().kind(),
-            ErrorKind::TimedOut
-        );
-        assert!(!reader.buffered_bytes().is_empty());
-        assert_eq!(
-            reader.read_message().unwrap().unwrap().raw.as_bytes(),
-            bytes
-        );
-        assert!(reader.read_message().unwrap().is_none());
+        for timeout_after in [4, 12, 25] {
+            let source = InterruptedStream {
+                data: std::io::Cursor::new(bytes.clone()),
+                timeout_after,
+                timed_out: false,
+            };
+            let mut reader = FrameReader::new(std::io::BufReader::with_capacity(8, source));
+            assert_eq!(
+                reader.read_buffered_message().unwrap_err().kind(),
+                ErrorKind::TimedOut
+            );
+            assert!(!reader.buffered_bytes().is_empty());
+            assert_eq!(
+                reader
+                    .read_buffered_message()
+                    .unwrap()
+                    .unwrap()
+                    .raw
+                    .as_bytes(),
+                bytes
+            );
+            assert!(reader.read_buffered_message().unwrap().is_none());
+        }
     }
 
     #[test]
@@ -439,8 +534,14 @@ mod tests {
         let buffered = std::io::BufReader::with_capacity(4096, source);
         let mut reader = FrameReader::new(buffered);
 
-        assert_eq!(reader.read_message().unwrap().unwrap().seq(), Some(1));
-        assert_eq!(reader.read_message().unwrap().unwrap().seq(), Some(2));
+        assert_eq!(
+            reader.read_buffered_message().unwrap().unwrap().seq(),
+            Some(1)
+        );
+        assert_eq!(
+            reader.read_buffered_message().unwrap().unwrap().seq(),
+            Some(2)
+        );
         // This counts calls into CountingRead, not operating-system syscalls.
         assert!(
             reads.get() <= 2,

@@ -63,7 +63,12 @@ def main():
     caller = OUT / "caller without source files"
     caller.mkdir()
     subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=install, check=True, stdout=subprocess.DEVNULL)
-    required = ["bin/exchange", "bin/client", "bin/playback", "traderctl", "configs/runtime.env", "configs/qf_exchange_settings", "configs/qf_connector_settings", "configs/instruments.txt", "examples/playback.txt", "systemd/rust-trader.service.in", "BUILD-INFO.json"]
+    required = [
+        "bin/exchange", "bin/client", "bin/playback", "traderctl", "FEATURES.md",
+        "configs/runtime.env", "configs/qf_exchange_settings", "configs/qf_connector_settings",
+        "configs/instruments.txt", "examples/playback.txt", "systemd/rust-trader.service.in",
+        "BUILD-INFO.json",
+    ]
     assert all((install / name).is_file() for name in required)
     for path in (install / "configs").iterdir():
         assert path.stat().st_uid == os.getuid() and os.access(path, os.W_OK)
@@ -73,14 +78,24 @@ def main():
     fix_port, rest_port = free_port(), free_port()
     while fix_port == rest_port:
         rest_port = free_port()
+    bind_ip = "127.0.0.2"
     cfg = install / "configs/qf_exchange_settings"
-    cfg.write_text(cfg.read_text().replace("SocketAcceptPort=5001", f"SocketAcceptPort={fix_port}"))
     runtime = install / "configs/runtime.env"
-    runtime.write_text(runtime.read_text().replace("REST_PORT=8080", f"REST_PORT={rest_port}").replace("START_TIMEOUT=15", "START_TIMEOUT=4"))
+    runtime.write_text(
+        runtime.read_text()
+        .replace("BIND_IP=0.0.0.0", f"BIND_IP={bind_ip}")
+        .replace("FIX_PORT=5001", f"FIX_PORT={fix_port}")
+        .replace("REST_PORT=8080", f"REST_PORT={rest_port}")
+    )
     instruments = install / "configs/instruments.txt"
-    instruments.write_text("101 DEPLOYMENT_SMOKE\n")
+    expected_symbols = sorted(
+        line.split()[1]
+        for line in instruments.read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith(("#", "//"))
+    )
     ctl = install / "traderctl"
     results = []
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def run(action, success=True):
         result = subprocess.run([str(ctl), action], cwd=caller, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=25)
@@ -88,17 +103,32 @@ def main():
         assert (result.returncode == 0) == success, results[-1]
         return result
 
-    def listeners_available():
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{rest_port}/api/instruments/", timeout=3) as response:
-            assert json.load(response) == ["DEPLOYMENT_SMOKE"]
-        with socket.create_connection(("127.0.0.1", fix_port), timeout=3):
+    def query(path, host=bind_ip):
+        with opener.open(f"http://{host}:{rest_port}{path}", timeout=3) as response:
+            return json.load(response)
+
+    def listeners_available(host=bind_ip):
+        assert query("/api/instruments/", host) == expected_symbols
+        with socket.create_connection((host, fix_port), timeout=3):
             pass
 
-    def no_listeners():
+    def no_listeners(host=bind_ip):
         for port in (fix_port, rest_port):
             with socket.socket() as probe:
-                assert probe.connect_ex(("127.0.0.1", port)) != 0, f"unexpected listener {port}"
+                assert probe.connect_ex((host, port)) != 0, f"unexpected listener {host}:{port}"
+
+    def run_client(*options, env=None):
+        result = subprocess.run(
+            [str(install / "bin/client"), *options],
+            cwd=caller,
+            input="quit\n",
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "we are logged out!" in result.stdout, result.stdout
 
     try:
         run("check")
@@ -110,12 +140,51 @@ def main():
         run("start")
         assert not old_console.exists() and unrelated_log.exists()
         listeners_available()
+        no_listeners("127.0.0.1")  # Both new listeners must respect BIND_IP.
+        run_client()
+        playback = subprocess.Popen([str(install / "bin/playback"), "-speed", "25"], cwd=caller)
+        try:
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and playback.poll() is None:
+                book = query("/api/book/700")
+                if book["bids"] and book["asks"]:
+                    assert (book["bids"][0]["price"], book["asks"][0]["price"]) == (430, 431), book
+                    break
+                time.sleep(.02)
+            else:
+                raise AssertionError("packaged playback quote never appeared in the REST book")
+            assert playback.wait(timeout=10) == 0
+        finally:
+            if playback.poll() is None:
+                playback.kill()
+                playback.wait(timeout=5)
+
+        connector = caller / "explicit peer settings"
+        connector.write_text(
+            (install / "configs/qf_connector_settings")
+            .read_text()
+            .replace("SocketConnectHost=localhost", f"SocketConnectHost={bind_ip}")
+            .replace("SocketConnectPort=5001", f"SocketConnectPort={fix_port}")
+        )
+        run_client("-fix", str(connector), env={**os.environ, "BIND_IP": "127.0.0.3", "FIX_PORT": "1"})
         first_identity = (install / "run/exchange.pid").read_text()
         run("status")
         run("start", success=False)
         assert (install / "run/exchange.pid").read_text() == first_identity
+        from fix42_wire import Peer
+        peer = Peer(fix_port, "ORDERHUB", host=bind_ip)
+        peer.send("1", [(112, "before-restart")])
+        last = peer.until(lambda msg: msg.get(112) == "before-restart")
         run("restart")
+        peer.socket.close()
         listeners_available()
+        peer = Peer(fix_port, "ORDERHUB", [(141, "N")], last_sent=peer.seq, host=bind_ip)
+        assert int(peer.logon[34]) == int(last[34]) + 1, (peer.logon, last)
+        peer.send("1", [(112, "after-restart")])
+        reply = peer.until(lambda msg: msg[35] != "d")
+        assert reply.get(112) == "after-restart", reply
+        print(f"PASS: traderctl restart FIX sequence {last[34]} -> {peer.logon[34]}")
+        peer.close()
         assert (install / "run/exchange.pid").read_text() != first_identity
         # Invalid edited runtime must not prevent status/stop of a live process.
         saved_runtime = runtime.read_text()
@@ -158,6 +227,13 @@ def main():
         no_listeners()
         cfg.write_text(saved_fix)
 
+        # Invalid network settings fail check before either listener opens.
+        for entry, bad in ((f"BIND_IP={bind_ip}", "BIND_IP=invalid"), (f"FIX_PORT={fix_port}", "FIX_PORT=0")):
+            runtime.write_text(saved_runtime.replace(entry, bad))
+            run("check", success=False)
+            no_listeners()
+        runtime.write_text(saved_runtime)
+
         # Real ordinary-user permissions: a non-writable FIX directory fails check.
         denied = install / "denied log directory"
         denied.mkdir()
@@ -174,7 +250,8 @@ def main():
 
         # A bound FIX port prevents readiness and successful start.
         with socket.socket() as occupied:
-            occupied.bind(("0.0.0.0", fix_port))
+            occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            occupied.bind((bind_ip, fix_port))
             occupied.listen()
             run("start", success=False)
         assert run("status", success=False).returncode == 3
@@ -183,6 +260,18 @@ def main():
         run("stop")
         assert any((install / "logs/app").glob("*.log")), "runtime output must be persisted"
         assert any(path.is_file() for path in (install / "logs").rglob("*event*")), "FIX connection event must be persisted"
+
+        # A preserved pre-upgrade config still supplies endpoints and symbols.
+        runtime.write_text(
+            "\n".join(line for line in saved_runtime.splitlines() if not line.startswith(("BIND_IP=", "FIX_PORT="))) + "\n"
+        )
+        cfg.write_text(saved_fix.replace("SocketAcceptPort=5001", f"SocketAcceptPort={fix_port}"))
+        instruments.write_text("101 DEPLOYMENT_SMOKE\n")
+        expected_symbols = ["DEPLOYMENT_SMOKE"]
+        run("check")
+        run("start")
+        listeners_available("127.0.0.1")
+        run("stop")
 
         unit = run("systemd-unit").stdout
         assert f"User={pwd.getpwuid(os.getuid()).pw_name}" in unit
@@ -201,7 +290,7 @@ def main():
         run("start")
         listeners_available()
         run("stop")
-        print(f"PASS: real musl archive deploy/check/start/stop/restart/identity/permissions/upgrade; {OUT}")
+        print(f"PASS: real musl archive deploy from one network config, REST/FIX/client/playback, lifecycle, permissions, legacy config and upgrade; {OUT}")
     finally:
         try:
             run("stop")

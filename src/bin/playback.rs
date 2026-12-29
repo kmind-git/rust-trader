@@ -1,9 +1,7 @@
 use std::io::BufRead;
 
-use rust_trader::fix::config::{ConfigError, FixConfig, SessionSettings};
-use rust_trader::fix::log::LogConfig;
-use rust_trader::fix::session::{Callback, Initiator, InitiatorConfig};
-use rust_trader::runtime::{self, RuntimeSettings};
+use rust_trader::fix::session::Callback;
+use rust_trader::runtime::{self, fatal as die, RuntimeSettings};
 
 struct NopCallback;
 
@@ -53,10 +51,7 @@ fn main() {
         .unwrap_or_else(|e| die(&format!("unable to locate installation: {e}")));
     let runtime_settings = RuntimeSettings::load(&root)
         .unwrap_or_else(|e| die(&format!("invalid runtime settings: {e}")));
-    let mut fix_path = root
-        .join("configs/qf_connector_settings")
-        .to_string_lossy()
-        .into_owned();
+    let mut fix_path = None;
     let mut file_path = if root.join("examples/playback.txt").is_file() {
         root.join("examples/playback.txt")
     } else {
@@ -70,7 +65,7 @@ fn main() {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-fix" => match args.next() {
-                Some(value) if !value.is_empty() => fix_path = value,
+                Some(value) if !value.is_empty() => fix_path = Some(value),
                 _ => die("-fix requires a settings file path"),
             },
             "-file" => match args.next() {
@@ -96,60 +91,14 @@ fn main() {
         }
     }
 
-    runtime_settings
-        .init_logging("playback")
-        .unwrap_or_else(|e| die(&format!("unable to initialize application log: {e}")));
-    let config = match FixConfig::load_file(&fix_path) {
-        Ok(config) => config,
-        Err(e) => die(&format!("unable to load fix settings {fix_path}: {e}")),
-    };
-    let settings = match config.initiator(Some(&sender_comp_id)) {
-        Ok(settings) => settings,
-        Err(e) => die_config(e),
-    };
-    if let Err(e) = FixConfig::validate_supported_runtime(&settings) {
-        die_config(e);
-    }
-    let sender_comp_id = required(&settings, "SenderCompID");
-    let target_comp_id = required(&settings, "TargetCompID");
-    let host = required(&settings, "SocketConnectHost");
-    let port = match settings.required_u16("initiator [SESSION]", "SocketConnectPort") {
-        Ok(port) => port,
-        Err(e) => die_config(e),
-    };
-    let heart_bt_int = match settings.required_u32("initiator [SESSION]", "HeartBtInt") {
-        Ok(value) => value,
-        Err(e) => die_config(e),
-    };
-    let mut log = match LogConfig::from_settings(&settings, "logs/playback") {
-        Ok(log) => log,
-        Err(e) => die_config(e),
-    };
-    log.dir = runtime::resolve(&root, &log.dir)
-        .to_string_lossy()
-        .into_owned();
-    if log.enabled {
-        rust_trader::fix::log::SessionLog::new(
-            &log.dir,
-            "FIX.4.2",
+    let mut initiator = runtime_settings
+        .connect_initiator(
+            "playback",
+            fix_path.as_deref(),
             &sender_comp_id,
-            &target_comp_id,
+            Box::new(NopCallback),
         )
-        .unwrap_or_else(|e| die(&format!("unable to initialize FIX log: {e}")));
-    }
-    let initiator_cfg = InitiatorConfig {
-        sender_comp_id,
-        target_comp_id,
-        host,
-        port,
-        heart_bt_int,
-        log,
-    };
-
-    let mut initiator = match Initiator::connect(initiator_cfg, Box::new(NopCallback)) {
-        Ok(initiator) => initiator,
-        Err(error) => die(&format!("unable to connect to exchange: {error}")),
-    };
+        .unwrap_or_else(|e| die(&e));
 
     let file = match std::fs::File::open(&file_path) {
         Ok(file) => file,
@@ -169,7 +118,7 @@ fn main() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let parts: Vec<&str> = line.split_whitespace().collect();
+        let parts = runtime::command_fields(&line);
         if parts.len() != 6 {
             println!("invalid format {}", line);
             continue;
@@ -214,25 +163,4 @@ fn main() {
         last_timestamp = Some(timestamp.to_string());
     }
     initiator.disconnect();
-}
-
-fn required(settings: &SessionSettings, key: &str) -> String {
-    settings
-        .get(key)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            die_config(ConfigError::Missing {
-                section: "initiator [SESSION]".to_string(),
-                key: key.to_string(),
-            })
-        })
-}
-
-fn die_config(error: ConfigError) -> ! {
-    die(&error.to_string())
-}
-
-fn die(message: &str) -> ! {
-    runtime::fatal(message)
 }

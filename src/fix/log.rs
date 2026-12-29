@@ -53,7 +53,7 @@ impl LogConfig {
 /// Cloneable handle shared between a session's reader and writer threads.
 #[derive(Clone)]
 pub struct SessionLog {
-    inner: Arc<Mutex<Option<DailyFiles>>>,
+    inner: Option<Arc<Mutex<DailyFiles>>>,
 }
 
 struct DailyFiles {
@@ -63,6 +63,7 @@ struct DailyFiles {
     retention_days: u64,
     messages: File,
     event: File,
+    line: Vec<u8>,
 }
 
 impl DailyFiles {
@@ -80,6 +81,7 @@ impl DailyFiles {
             retention_days,
             messages,
             event,
+            line: Vec::new(),
         };
         files.prune();
         Ok(files)
@@ -105,6 +107,27 @@ impl DailyFiles {
         {
             log::warn!("FIX log retention cleanup failed: {error}");
         }
+    }
+
+    fn write(
+        &mut self,
+        event: bool,
+        raw: &[u8],
+        now: DateTime<FixedOffset>,
+    ) -> std::io::Result<()> {
+        self.rotate(now.date_naive())?;
+        // Format into memory before appending so the timestamp, message and
+        // newline reach the file in one write on the usual path.
+        self.line.clear();
+        write!(self.line, "{}: ", now.format("%Y%m%d-%H:%M:%S%.3f"))?;
+        self.line.extend_from_slice(raw);
+        self.line.push(b'\n');
+        let file = if event {
+            &mut self.event
+        } else {
+            &mut self.messages
+        };
+        file.write_all(&self.line)
     }
 }
 
@@ -196,66 +219,67 @@ impl SessionLog {
         days: u64,
     ) -> std::io::Result<SessionLog> {
         Ok(SessionLog {
-            inner: Arc::new(Mutex::new(Some(DailyFiles::open(dir, prefix, date, days)?))),
+            inner: Some(Arc::new(Mutex::new(DailyFiles::open(
+                dir, prefix, date, days,
+            )?))),
         })
     }
 
     /// Disabled handle: `Logging=N`, every write is a no-op.
     pub fn disabled() -> SessionLog {
-        SessionLog {
-            inner: Arc::new(Mutex::new(None)),
-        }
+        SessionLog { inner: None }
     }
 
     /// Write received bytes unchanged, including all ignored extension fields.
     pub fn incoming(&self, raw: &str) {
-        self.write_record(false, raw.as_bytes(), Local::now().fixed_offset());
+        self.write_record(false, raw.as_bytes(), local_time);
     }
 
     /// Record an outbound raw message.
     pub fn outgoing(&self, raw: &str) {
-        self.write_record(false, raw.as_bytes(), Local::now().fixed_offset());
+        self.outgoing_frame(raw.as_bytes());
+    }
+
+    pub(crate) fn outgoing_frame(&self, raw: &[u8]) {
+        self.write_record(false, raw, local_time);
     }
 
     /// Preserve malformed/truncated frames losslessly as hex so arbitrary
     /// bytes cannot inject line breaks into the messages log.
     pub fn incoming_bytes(&self, raw: &[u8]) {
+        if self.inner.is_none() {
+            return;
+        }
         let mut encoded = String::with_capacity(7 + raw.len() * 2);
         encoded.push_str("in-hex ");
         for byte in raw {
             use std::fmt::Write as _;
             let _ = write!(&mut encoded, "{byte:02X}");
         }
-        self.write_record(false, encoded.as_bytes(), Local::now().fixed_offset());
+        self.incoming(&encoded);
     }
 
     /// Record a session state-machine event.
     pub fn event(&self, text: &str) {
-        self.write_record(true, text.as_bytes(), Local::now().fixed_offset());
+        self.write_record(true, text.as_bytes(), local_time);
     }
 
-    fn write_record(&self, event: bool, raw: &[u8], now: DateTime<FixedOffset>) {
-        let mut guard = self.inner.lock().unwrap();
-        if let Some(files) = guard.as_mut() {
-            let result = (|| {
-                files.rotate(now.date_naive())?;
-                let file = if event {
-                    &mut files.event
-                } else {
-                    &mut files.messages
-                };
-                write!(file, "{}: ", now.format("%Y%m%d-%H:%M:%S%.3f"))?;
-                file.write_all(raw)?;
-                file.write_all(b"\n")
-            })();
-            if let Err(error) = result {
-                log::warn!(
-                    "FIX {} log write failed: {error}",
-                    if event { "event" } else { "message" }
-                );
-            }
+    fn write_record(&self, event: bool, raw: &[u8], now: impl FnOnce() -> DateTime<FixedOffset>) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let now = now();
+        if let Err(error) = inner.lock().unwrap().write(event, raw, now) {
+            log::warn!(
+                "FIX {} log write failed: {error}",
+                if event { "event" } else { "message" }
+            );
         }
     }
+}
+
+fn local_time() -> DateTime<FixedOffset> {
+    Local::now().fixed_offset()
 }
 
 /// Session filename prefix, with path separators/control characters removed.
@@ -327,9 +351,9 @@ mod tests {
         let now = time("2026-10-27T09:30:01.123+05:30");
         let inbound = b"8=FIX.4.2\x0135=A\x019001=abc\x0110=000\x01";
         let outbound = b"8=FIX.4.2\x0135=0\x0110=000\x01";
-        log.write_record(false, inbound, now);
-        log.write_record(false, outbound, now);
-        log.write_record(true, b"Received logon request", now);
+        log.write_record(false, inbound, || now);
+        log.write_record(false, outbound, || now);
+        log.write_record(true, b"Received logon request", || now);
         drop(log);
 
         let daily = dir.join("2026-10-27");
@@ -352,13 +376,13 @@ mod tests {
         let dir = test_dir("midnight");
         let prefix = filename_prefix("FIX.4.2", "GOX", "CLIENT");
         let log = SessionLog::new_at(dir.clone(), prefix.clone(), date("2026-10-27"), 14).unwrap();
-        log.write_record(false, b"before", time("2026-10-27T23:59:59.999-04:00"));
-        log.write_record(true, b"after event", time("2026-10-28T00:00:00.000-04:00"));
-        log.write_record(
-            false,
-            b"after message",
-            time("2026-10-28T00:00:00.001-04:00"),
-        );
+        log.write_record(false, b"before", || time("2026-10-27T23:59:59.999-04:00"));
+        log.write_record(true, b"after event", || {
+            time("2026-10-28T00:00:00.000-04:00")
+        });
+        log.write_record(false, b"after message", || {
+            time("2026-10-28T00:00:00.001-04:00")
+        });
         drop(log);
         assert_eq!(
             std::fs::read_to_string(
@@ -389,14 +413,12 @@ mod tests {
         let dir = test_dir("rotation-failure");
         let prefix = filename_prefix("FIX.4.2", "GOX", "CLIENT");
         let log = SessionLog::new_at(dir.clone(), prefix.clone(), date("2026-10-27"), 0).unwrap();
-        log.write_record(false, b"before", time("2026-10-27T23:59:59Z"));
+        log.write_record(false, b"before", || time("2026-10-27T23:59:59Z"));
         // A regular file prevents creation of tomorrow's date directory.
         std::fs::write(dir.join("2026-10-28"), b"obstacle").unwrap();
-        log.write_record(
-            false,
-            b"must not enter yesterday",
-            time("2026-10-28T00:00:00Z"),
-        );
+        log.write_record(false, b"must not enter yesterday", || {
+            time("2026-10-28T00:00:00Z")
+        });
         drop(log);
         assert_eq!(
             std::fs::read_to_string(
@@ -448,7 +470,7 @@ mod tests {
         drop(log);
         // Rotation applies retention again, including for an existing session.
         let log = SessionLog::new_at(dir.clone(), prefix.clone(), date("2026-10-27"), 14).unwrap();
-        log.write_record(true, b"next day", time("2026-10-28T00:00:00Z"));
+        log.write_record(true, b"next day", || time("2026-10-28T00:00:00Z"));
         assert!(!dir.join("2026-10-14").exists());
         drop(log);
         std::fs::remove_dir_all(&dir).ok();

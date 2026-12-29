@@ -61,7 +61,7 @@ def closed(number):
 
 results = []
 for index, content in enumerate([None, "", "# empty\n", "bad IBM\n", "0 IBM\n",
-                                 "1 IBM extra\n", "1 IBM\n1 AAPL\n", "1 IBM\n2 IBM\n"]):
+                                 "1 IBM\textra\n", "1 IBM\n1 AAPL\n", "1 IBM\n2 IBM\n"]):
     name = f"bad-instruments-{index}"
     fix, rest = port(), port()
     instrument = OUT / f"{name}.txt"
